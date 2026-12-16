@@ -834,4 +834,260 @@ class ExampleRobolectricTest {
         assertEquals(1, overlay.totalMaskCount())
         bmp.recycle()
     }
+
+    @Test
+    fun `anatomy analyzer enforces exact Halachic female rules allowing face, forearms, and lower calves while blocking upper arms, neckline, and above mid-calf`() {
+        val w = 200
+        val h = 300
+        val skinColor = android.graphics.Color.rgb(218, 170, 140)
+        val clothColor = android.graphics.Color.rgb(30, 46, 72)
+        val bgColor = android.graphics.Color.rgb(245, 245, 248)
+
+        // Full-body female pose (shoulders = hip width -> FEMALE_OR_UNKNOWN)
+        val femalePose = com.example.vision.PoseSnapshot(
+            nose = com.example.vision.BodyPoint(100f, 32f, 0.98f),
+            leftEye = com.example.vision.BodyPoint(92f, 26f, 0.98f),
+            rightEye = com.example.vision.BodyPoint(108f, 26f, 0.98f),
+            leftShoulder = com.example.vision.BodyPoint(75f, 70f, 0.98f),
+            rightShoulder = com.example.vision.BodyPoint(125f, 70f, 0.98f),
+            leftElbow = com.example.vision.BodyPoint(55f, 120f, 0.98f),
+            rightElbow = com.example.vision.BodyPoint(145f, 120f, 0.98f),
+            leftWrist = com.example.vision.BodyPoint(45f, 165f, 0.98f),
+            rightWrist = com.example.vision.BodyPoint(155f, 165f, 0.98f),
+            leftHip = com.example.vision.BodyPoint(78f, 155f, 0.98f),
+            rightHip = com.example.vision.BodyPoint(122f, 155f, 0.98f),
+            leftKnee = com.example.vision.BodyPoint(82f, 215f, 0.98f),
+            rightKnee = com.example.vision.BodyPoint(118f, 215f, 0.98f),
+            leftAnkle = com.example.vision.BodyPoint(82f, 275f, 0.98f),
+            rightAnkle = com.example.vision.BodyPoint(118f, 275f, 0.98f)
+        )
+        val faceBox = android.graphics.Rect(82, 12, 118, 52)
+
+        fun buildBaseModestPixels(): Pair<IntArray, FloatArray> {
+            val px = IntArray(w * h) { bgColor }
+            val mask = FloatArray(w * h) { 0f }
+            // Paint whole body silhouette in dark modest clothing
+            for (y in 12..282) {
+                for (x in 40..160) {
+                    mask[y * w + x] = 0.95f
+                    px[y * w + x] = clothColor
+                }
+            }
+            // Face is skin (ALWAYS OK)
+            for (y in faceBox.top..faceBox.bottom) {
+                for (x in faceBox.left..faceBox.right) {
+                    px[y * w + x] = skinColor
+                }
+            }
+            return px to mask
+        }
+
+        // Case 1: Modest female with exposed FACE + FOREARMS (below elbow) + LOWER CALVES/ANKLES (below mid-calf y=245..275) -> MUST STAY CLEAN!
+        val (modestPx, modestMask) = buildBaseModestPixels()
+        // Exposed forearms (below elbows y=128..168)
+        for (y in 128..168) {
+            for (x in 40..56) modestPx[y * w + x] = skinColor
+            for (x in 144..160) modestPx[y * w + x] = skinColor
+        }
+        // Exposed lower calves & ankles (below mid-calf y=250..278)
+        for (y in 250..278) {
+            for (x in 74..90) modestPx[y * w + x] = skinColor
+            for (x in 110..126) modestPx[y * w + x] = skinColor
+        }
+        val modestEval = com.example.vision.TzniusAnatomyAnalyzer.evaluateAnatomy(
+            pixels = modestPx,
+            w = w,
+            h = h,
+            personMask = modestMask,
+            maskW = w,
+            maskH = h,
+            faceRects = listOf(faceBox),
+            pose = femalePose,
+            strictness = com.example.data.model.VisionStrictness.STANDARD
+        )
+        assertFalse("Female with exposed face, forearms below elbow, and lower calves below mid-calf must stay clean", modestEval.isQuestionable)
+
+        // Case 2: Exposed skin on UPPER ARMS above elbow (shoulder -> elbow y=72..116) -> MUST BE BLOCKED!
+        val (upperArmPx, upperArmMask) = buildBaseModestPixels()
+        for (y in 72..116) {
+            for (x in 52..76) upperArmPx[y * w + x] = skinColor
+            for (x in 124..148) upperArmPx[y * w + x] = skinColor
+        }
+        val upperArmEval = com.example.vision.TzniusAnatomyAnalyzer.evaluateAnatomy(
+            pixels = upperArmPx,
+            w = w,
+            h = h,
+            personMask = upperArmMask,
+            maskW = w,
+            maskH = h,
+            faceRects = listOf(faceBox),
+            pose = femalePose,
+            strictness = com.example.data.model.VisionStrictness.STANDARD
+        )
+        assertTrue("Female exposed upper arms above elbow must be blocked", upperArmEval.isQuestionable)
+
+        // Case 3: Exposed skin BELOW NECKLINE (chest/decolletage y=70..115) -> MUST BE BLOCKED!
+        val (necklinePx, necklineMask) = buildBaseModestPixels()
+        for (y in 70..115) {
+            for (x in 76..124) necklinePx[y * w + x] = skinColor
+        }
+        val necklineEval = com.example.vision.TzniusAnatomyAnalyzer.evaluateAnatomy(
+            pixels = necklinePx,
+            w = w,
+            h = h,
+            personMask = necklineMask,
+            maskW = w,
+            maskH = h,
+            faceRects = listOf(faceBox),
+            pose = femalePose,
+            strictness = com.example.data.model.VisionStrictness.STANDARD
+        )
+        assertTrue("Female exposed skin below neckline must be blocked", necklineEval.isQuestionable)
+
+        // Case 4: Exposed skin ABOVE MID-CALF (thighs & knees y=165..238) -> MUST BE BLOCKED!
+        val (legPx, legMask) = buildBaseModestPixels()
+        for (y in 165..238) {
+            for (x in 72..94) legPx[y * w + x] = skinColor
+            for (x in 106..128) legPx[y * w + x] = skinColor
+        }
+        val legEval = com.example.vision.TzniusAnatomyAnalyzer.evaluateAnatomy(
+            pixels = legPx,
+            w = w,
+            h = h,
+            personMask = legMask,
+            maskW = w,
+            maskH = h,
+            faceRects = listOf(faceBox),
+            pose = femalePose,
+            strictness = com.example.data.model.VisionStrictness.STANDARD
+        )
+        assertTrue("Female exposed skin above mid-calf must be blocked", legEval.isQuestionable)
+    }
+
+    @Test
+    fun `anatomy analyzer restricts clearly male subjects strictly to the underwear zone`() {
+        val w = 200
+        val h = 300
+        val skinColor = android.graphics.Color.rgb(218, 170, 140)
+        val beardColor = android.graphics.Color.rgb(34, 26, 22)
+        val shortsColor = android.graphics.Color.rgb(24, 48, 84)
+        val bgColor = android.graphics.Color.rgb(245, 245, 248)
+
+        val malePose = com.example.vision.PoseSnapshot(
+            nose = com.example.vision.BodyPoint(100f, 32f, 0.98f),
+            leftShoulder = com.example.vision.BodyPoint(66f, 70f, 0.98f),
+            rightShoulder = com.example.vision.BodyPoint(134f, 70f, 0.98f),
+            leftElbow = com.example.vision.BodyPoint(48f, 120f, 0.98f),
+            rightElbow = com.example.vision.BodyPoint(152f, 120f, 0.98f),
+            leftHip = com.example.vision.BodyPoint(78f, 155f, 0.98f),
+            rightHip = com.example.vision.BodyPoint(122f, 155f, 0.98f),
+            leftKnee = com.example.vision.BodyPoint(82f, 220f, 0.98f),
+            rightKnee = com.example.vision.BodyPoint(118f, 220f, 0.98f),
+            leftAnkle = com.example.vision.BodyPoint(82f, 280f, 0.98f),
+            rightAnkle = com.example.vision.BodyPoint(118f, 280f, 0.98f)
+        )
+        val faceBox = android.graphics.Rect(80, 10, 120, 56)
+
+        fun buildBeardedMalePixels(coverUnderwear: Boolean): Pair<IntArray, FloatArray> {
+            val px = IntArray(w * h) { bgColor }
+            val mask = FloatArray(w * h) { 0f }
+            // Paint shirtless chest, arms, and lower legs as skin
+            for (y in 10..285) {
+                for (x in 46..154) {
+                    mask[y * w + x] = 0.95f
+                    px[y * w + x] = skinColor
+                }
+            }
+            // Dark beard on lower jaw of face box -> unambiguously confirms CLEARLY_MALE
+            for (y in 40..55) {
+                for (x in 86..114) {
+                    px[y * w + x] = beardColor
+                }
+            }
+            if (coverUnderwear) {
+                // Wearing swim trunks/underwear over pelvic zone (y=142..186)
+                for (y in 142..186) {
+                    for (x in 66..134) {
+                        px[y * w + x] = shortsColor
+                    }
+                }
+            }
+            return px to mask
+        }
+
+        // 1. Male with covered underwear zone (even with bare arms, chest, and lower legs) -> ALLOWED!
+        val (coveredPx, coveredMask) = buildBeardedMalePixels(coverUnderwear = true)
+        val coveredEval = com.example.vision.TzniusAnatomyAnalyzer.evaluateAnatomy(
+            pixels = coveredPx,
+            w = w,
+            h = h,
+            personMask = coveredMask,
+            maskW = w,
+            maskH = h,
+            faceRects = listOf(faceBox),
+            pose = malePose,
+            strictness = com.example.data.model.VisionStrictness.STANDARD
+        )
+        assertEquals(com.example.vision.SubjectModestyProfile.CLEARLY_MALE, coveredEval.profile)
+        assertFalse("Clearly male with covered underwear zone must stay allowed", coveredEval.isQuestionable)
+
+        // 2. Male with exposed underwear/pelvic zone -> MUST BE BLOCKED!
+        val (exposedPx, exposedMask) = buildBeardedMalePixels(coverUnderwear = false)
+        val exposedEval = com.example.vision.TzniusAnatomyAnalyzer.evaluateAnatomy(
+            pixels = exposedPx,
+            w = w,
+            h = h,
+            personMask = exposedMask,
+            maskW = w,
+            maskH = h,
+            faceRects = listOf(faceBox),
+            pose = malePose,
+            strictness = com.example.data.model.VisionStrictness.STANDARD
+        )
+        assertEquals(com.example.vision.SubjectModestyProfile.CLEARLY_MALE, exposedEval.profile)
+        assertTrue("Clearly male with exposed underwear zone must be blocked", exposedEval.isQuestionable)
+    }
+
+    @Test
+    fun `chrome HTML Image nodes are extracted and overlay shifts covers live during scroll`() {
+        val chromeNodes = listOf(
+            com.example.accessibility.AccessibilityNodeSnapshot(
+                className = "android.widget.Image",
+                viewIdResourceName = "",
+                text = "",
+                contentDescription = "Article photo",
+                boundsInScreen = android.graphics.Rect(40, 400, 540, 820)
+            )
+        )
+        val result = com.example.accessibility.AccessibilityTreePolicyEngine.evaluateTree(
+            packageName = "com.android.chrome",
+            nodes = chromeNodes,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            density = 3f,
+            settings = com.example.security.GuardSettingsSnapshot(),
+            isAdminUnlocked = false
+        )
+        assertEquals("Chrome android.widget.Image must be captured as an exact photo container", 1, result.candidatePhotoBounds.size)
+
+        // Verify live scroll tracking shifts masks smoothly and prunes off-screen masks
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val overlay = com.example.accessibility.AccessibilityOverlayView(context)
+        overlay.updatePhotoMasks(
+            masks = listOf(
+                com.example.accessibility.OverlayMaskPatch(
+                    screenRect = android.graphics.Rect(40, 400, 540, 820),
+                    fillColor = android.graphics.Color.BLACK,
+                    isFullPhotoRemoval = true
+                )
+            ),
+            style = com.example.data.model.PatchStyle.SOLID_BLACK
+        )
+        overlay.shiftMasksBy(dx = 0, dy = -150, screenWidth = 1080, screenHeight = 2400)
+        assertEquals(android.graphics.Rect(40, 250, 540, 670), overlay.currentPhotoMaskRects().first())
+
+        // Scrolling completely past top of screen prunes the mask automatically
+        overlay.shiftMasksBy(dx = 0, dy = -800, screenWidth = 1080, screenHeight = 2400)
+        assertEquals(0, overlay.currentPhotoMaskRects().size)
+    }
 }

@@ -100,7 +100,7 @@ object AccessibilityTreePolicyEngine {
 
     fun extractSnapshots(
         root: AccessibilityNodeInfo?,
-        maxNodes: Int = 280
+        maxNodes: Int = 420
     ): List<AccessibilityNodeSnapshot> {
         if (root == null) return emptyList()
         val result = ArrayList<AccessibilityNodeSnapshot>(128)
@@ -232,10 +232,13 @@ object AccessibilityTreePolicyEngine {
                 }
             }
 
-            // 5. Collect explicit native ImageView / Media container bounds (skip tiny icons/avatars/banners)
+            // 5. Collect explicit native ImageView + Chrome/WebView HTML <img> (android.widget.Image) bounds
             val isImageClass = node.className.endsWith("ImageView") ||
+                node.className.endsWith(".Image") ||
+                node.className == "android.widget.Image" ||
                 node.className.contains("DraweeView", ignoreCase = true) ||
                 node.className.contains("PhotoView", ignoreCase = true) ||
+                node.className.contains("VideoView", ignoreCase = true) ||
                 node.viewIdResourceName.contains("photo", ignoreCase = true) ||
                 node.viewIdResourceName.contains("image", ignoreCase = true) ||
                 node.viewIdResourceName.contains("media_container", ignoreCase = true) ||

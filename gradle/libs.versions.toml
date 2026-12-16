@@ -44,6 +44,7 @@ mediapipeTasksVision = "0.10.29"
 mlkitTextRecognition = "16.0.1"
 mlkitSegmentationSelfie = "16.0.0-beta6"
 mlkitFaceDetection = "16.1.7"
+mlkitPoseDetection = "18.0.0-beta5"
 
 
 [libraries]
@@ -102,6 +103,7 @@ mediapipe-tasks-vision = { group = "com.google.mediapipe", name = "tasks-vision"
 mlkit-text-recognition = { group = "com.google.mlkit", name = "text-recognition", version.ref = "mlkitTextRecognition" }
 mlkit-segmentation-selfie = { group = "com.google.mlkit", name = "segmentation-selfie", version.ref = "mlkitSegmentationSelfie" }
 mlkit-face-detection = { group = "com.google.mlkit", name = "face-detection", version.ref = "mlkitFaceDetection" }
+mlkit-pose-detection = { group = "com.google.mlkit", name = "pose-detection", version.ref = "mlkitPoseDetection" }
 
 
 [plugins]

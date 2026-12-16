@@ -7,11 +7,16 @@ import android.util.Log
 import com.example.data.model.PatchStyle
 import com.example.data.model.VisionStrictness
 import com.example.data.model.VisualFilterMode
+import com.example.vision.PoseSnapshot
+import com.example.vision.TzniusAnatomyAnalyzer
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
+import com.google.mlkit.vision.pose.PoseDetection
+import com.google.mlkit.vision.pose.PoseDetector
+import com.google.mlkit.vision.pose.defaults.PoseDetectorOptions
 import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.Segmenter
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
@@ -19,20 +24,31 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.min
 
+data class PhotoScanReport(
+    val patches: List<OverlayMaskPatch>,
+    val cleanPhotoRects: List<Rect>
+)
+
 /**
- * Bundled Google ML Kit (Selfie Segmentation + Face Detection) analyzer for regular apps
- * captured via Android 11+ AccessibilityService.takeScreenshot().
+ * Bundled Google ML Kit (Pose Detection 33 landmarks + Face Detection + Selfie Segmentation)
+ * photo analyzer for regular Android apps (Chrome, native WhatsApp, social/news/gallery apps).
  *
- * Key guarantees:
- * - Only acts when ML Kit's neural network confirms a real human person is present -> logos,
- *   whiteboards, UI buttons, slides, and Torah text NEVER trigger false positives.
- * - Excludes ML-detected modest face boxes so normal portraits remain untouched.
- * - Supports all 3 parent-configurable modes:
- *     1. REMOVE_QUESTIONABLE_PHOTOS: covers the entire photo frame with a 100% solid opaque cover
- *     2. SKIN_FILTERING: draws tight 100% solid opaque covers strictly over exposed body skin
- *     3. BLOCK_ALL_PHOTOS: hides all detected photo containers immediately (0ms ML)
+ * Uses [TzniusAnatomyAnalyzer] to enforce exact Halachic anatomy rules:
+ * - Faces are ALWAYS okay.
+ * - Females (and uncertain subjects): arms above elbow, legs above mid-calf, and below neckline
+ *   are covered or removed; forearms/hands and lower calves/ankles stay visible.
+ * - Clearly male subjects: ONLY the underwear / pelvic region is covered or removed.
  */
 class RegularAppPhotoAnalyzer {
+
+    private val poseDetector: PoseDetector? = runCatching {
+        val opts = PoseDetectorOptions.Builder()
+            .setDetectorMode(PoseDetectorOptions.SINGLE_IMAGE_MODE)
+            .build()
+        PoseDetection.getClient(opts)
+    }.onFailure { err ->
+        Log.w(TAG, "ML Kit PoseDetector unavailable: ${err.message}")
+    }.getOrNull()
 
     private val selfieSegmenter: Segmenter? = runCatching {
         val opts = SelfieSegmenterOptions.Builder()
@@ -46,7 +62,7 @@ class RegularAppPhotoAnalyzer {
     private val faceDetector: FaceDetector? = runCatching {
         val opts = FaceDetectorOptions.Builder()
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-            .setMinFaceSize(0.08f)
+            .setMinFaceSize(0.05f)
             .build()
         FaceDetection.getClient(opts)
     }.onFailure { err ->
@@ -59,13 +75,14 @@ class RegularAppPhotoAnalyzer {
         filterMode: VisualFilterMode,
         strictness: VisionStrictness,
         patchStyle: PatchStyle
-    ): List<OverlayMaskPatch> {
+    ): PhotoScanReport {
         val patches = mutableListOf<OverlayMaskPatch>()
+        val cleanRects = mutableListOf<Rect>()
         val scrW = screenshot.width
         val scrH = screenshot.height
-        if (scrW < 64 || scrH < 64) return emptyList()
+        if (scrW < 64 || scrH < 64) return PhotoScanReport(emptyList(), emptyList())
 
-        // 1. Inspect explicit native photo containers (WhatsApp images, social/news/gallery ImageViews)
+        // 1. Inspect every explicit native ImageView & Chrome HTML <img> container individually
         for (nodeRect in treeResult.candidatePhotoBounds) {
             val clipped = clipToBitmap(nodeRect, scrW, scrH) ?: continue
             if (filterMode == VisualFilterMode.BLOCK_ALL_PHOTOS) {
@@ -90,29 +107,46 @@ class RegularAppPhotoAnalyzer {
             )
             if (patch != null) {
                 patches.add(patch)
+            } else {
+                cleanRects.add(clipped)
             }
         }
 
-        // 2. For browsers / WebViews where HTML <img> elements don't expose individual Android ImageViews
+        // 2. Browser / WebView fallback for CSS background-image / canvas / unexposed images:
+        //    Scan overlapping upper & lower viewport bands so multi-photo webpages never miss a 2nd/3rd person!
         val webRect = treeResult.webViewContentBounds
         if (treeResult.hasWebViewOrBrowserCanvas && webRect != null) {
             val clippedWeb = clipToBitmap(webRect, scrW, scrH)
             if (clippedWeb != null) {
-                val webPatch = inspectRegionWithMlKit(
-                    screenshot = screenshot,
-                    regionOnScreen = clippedWeb,
-                    isExactPhotoContainer = false,
-                    filterMode = filterMode,
-                    strictness = strictness,
-                    patchStyle = patchStyle
-                )
-                if (webPatch != null) {
-                    patches.add(webPatch)
+                val bands = buildViewportScanBands(clippedWeb)
+                for (band in bands) {
+                    val patch = inspectRegionWithMlKit(
+                        screenshot = screenshot,
+                        regionOnScreen = band,
+                        isExactPhotoContainer = false,
+                        filterMode = filterMode,
+                        strictness = strictness,
+                        patchStyle = patchStyle
+                    )
+                    if (patch != null && patches.none { existing -> rectOverlapRatio(existing.screenRect, patch.screenRect) > 0.65f }) {
+                        patches.add(patch)
+                    }
                 }
             }
         }
 
-        return patches
+        return PhotoScanReport(patches = patches, cleanPhotoRects = cleanRects)
+    }
+
+    private fun buildViewportScanBands(viewport: Rect): List<Rect> {
+        val vh = viewport.height()
+        if (vh < 500) return listOf(viewport)
+        val midTop = viewport.top + (vh * 0.56f).toInt()
+        val midBot = viewport.top + (vh * 0.44f).toInt()
+        return listOf(
+            Rect(viewport.left, viewport.top, viewport.right, midTop),
+            Rect(viewport.left, midBot, viewport.right, viewport.bottom)
+        )
     }
 
     private fun inspectRegionWithMlKit(
@@ -123,7 +157,6 @@ class RegularAppPhotoAnalyzer {
         strictness: VisionStrictness,
         patchStyle: PatchStyle
     ): OverlayMaskPatch? {
-        val segmenter = selfieSegmenter ?: return null
         val regW = regionOnScreen.width()
         val regH = regionOnScreen.height()
         if (regW < 48 || regH < 48) return null
@@ -132,7 +165,7 @@ class RegularAppPhotoAnalyzer {
             Bitmap.createBitmap(screenshot, regionOnScreen.left, regionOnScreen.top, regW, regH)
         }.getOrNull() ?: return null
 
-        val maxDim = if (isExactPhotoContainer) 256 else 360
+        val maxDim = if (isExactPhotoContainer) 288 else 384
         val scale = min(1f, maxDim.toFloat() / max(regW, regH).toFloat())
         val scaledW = (regW * scale).toInt().coerceAtLeast(32)
         val scaledH = (regH * scale).toInt().coerceAtLeast(32)
@@ -144,48 +177,58 @@ class RegularAppPhotoAnalyzer {
 
         try {
             val inputImage = InputImage.fromBitmap(working, 0)
-            val segMask = runCatching {
-                Tasks.await(segmenter.process(inputImage), 2, TimeUnit.SECONDS)
-            }.getOrNull() ?: return null
 
-            val maskW = segMask.width
-            val maskH = segMask.height
-            val maskBuf = segMask.buffer
-            maskBuf.rewind()
-            val personMask = FloatArray(maskW * maskH)
-            var personCount = 0
-            for (i in personMask.indices) {
-                val conf = maskBuf.float
-                personMask[i] = conf
-                if (conf >= PERSON_CONFIDENCE_THRESHOLD) personCount++
+            // 1. Run bundled ML Kit Pose Detection (33 anatomical landmarks)
+            val poseSnapshot = poseDetector?.let { detector ->
+                runCatching {
+                    val pose = Tasks.await(detector.process(inputImage), 1600, TimeUnit.MILLISECONDS)
+                    PoseSnapshot.fromMlKitPose(pose)
+                }.getOrNull()
             }
 
-            val personFrac = personCount.toFloat() / personMask.size.coerceAtLeast(1)
-            val minPersonFrac = if (isExactPhotoContainer) strictness.minBoxFraction else strictness.minBoxFraction * 0.45f
-            if (personFrac < minPersonFrac) {
-                return null
+            // 2. Run bundled ML Kit Selfie Segmentation
+            var personMask: FloatArray? = null
+            var maskW = 0
+            var maskH = 0
+            selfieSegmenter?.let { seg ->
+                val segMask = runCatching {
+                    Tasks.await(seg.process(inputImage), 1600, TimeUnit.MILLISECONDS)
+                }.getOrNull()
+                if (segMask != null) {
+                    maskW = segMask.width
+                    maskH = segMask.height
+                    val buf = segMask.buffer
+                    buf.rewind()
+                    val arr = FloatArray(maskW * maskH)
+                    for (i in arr.indices) {
+                        arr[i] = buf.float
+                    }
+                    personMask = arr
+                }
             }
 
-            // Detect modest faces so faces alone are not treated as exposed body skin
+            // 3. Run bundled ML Kit Face Detection (faces are always allowed + beard cue)
             val faceRects = mutableListOf<Rect>()
-            val detector = faceDetector
-            if (detector != null) {
+            faceDetector?.let { detector ->
                 val faces = runCatching {
-                    Tasks.await(detector.process(inputImage), 1500, TimeUnit.MILLISECONDS)
+                    Tasks.await(detector.process(inputImage), 1200, TimeUnit.MILLISECONDS)
                 }.getOrNull().orEmpty()
                 for (face in faces) {
                     val b = face.boundingBox
-                    val padX = (b.width() * 0.12f).toInt()
-                    val padY = (b.height() * 0.14f).toInt()
                     faceRects.add(
                         Rect(
-                            (b.left - padX).coerceIn(0, scaledW),
-                            (b.top - padY).coerceIn(0, scaledH),
-                            (b.right + padX).coerceIn(0, scaledW),
-                            (b.bottom + padY).coerceIn(0, scaledH)
+                            b.left.coerceIn(0, scaledW),
+                            b.top.coerceIn(0, scaledH),
+                            b.right.coerceIn(0, scaledW),
+                            b.bottom.coerceIn(0, scaledH)
                         )
                     )
                 }
+            }
+
+            // Fast exit if none of the ML models found a person or face at all
+            if (poseSnapshot == null && faceRects.isEmpty() && personMask == null) {
+                return null
             }
 
             val pixels = IntArray(scaledW * scaledH)
@@ -199,6 +242,7 @@ class RegularAppPhotoAnalyzer {
                 maskW = maskW,
                 maskH = maskH,
                 faceRects = faceRects,
+                pose = poseSnapshot,
                 regionOnScreen = regionOnScreen,
                 isExactPhotoContainer = isExactPhotoContainer,
                 filterMode = filterMode,
@@ -211,14 +255,14 @@ class RegularAppPhotoAnalyzer {
     }
 
     /**
-     * Pure deterministic evaluator (unit-testable without native TFLite runtime) that converts an
-     * ML Kit person mask + face boxes + pixel array into 100% solid opaque screen-space cover patches.
+     * Pure deterministic evaluator (unit-testable without native TFLite runtime) that converts
+     * Pose landmarks + Face boxes + Person segmentation into 100% solid opaque screen-space covers.
      */
     internal fun analyzePersonMaskForPatches(
         pixels: IntArray,
         w: Int,
         h: Int,
-        personMask: FloatArray,
+        personMask: FloatArray?,
         maskW: Int,
         maskH: Int,
         faceRects: List<Rect>,
@@ -226,67 +270,23 @@ class RegularAppPhotoAnalyzer {
         isExactPhotoContainer: Boolean,
         filterMode: VisualFilterMode,
         strictness: VisionStrictness,
-        patchStyle: PatchStyle
+        patchStyle: PatchStyle,
+        pose: PoseSnapshot? = null
     ): OverlayMaskPatch? {
-        var totalPersonPx = 0
-        var exposedSkinPx = 0
-        var personMinX = w
-        var personMinY = h
-        var personMaxX = 0
-        var personMaxY = 0
-        var skinMinX = w
-        var skinMinY = h
-        var skinMaxX = 0
-        var skinMaxY = 0
+        val eval = TzniusAnatomyAnalyzer.evaluateAnatomy(
+            pixels = pixels,
+            w = w,
+            h = h,
+            personMask = personMask,
+            maskW = maskW,
+            maskH = maskH,
+            faceRects = faceRects,
+            pose = pose,
+            strictness = strictness,
+            isExactPhotoContainer = isExactPhotoContainer
+        )
 
-        val skinMask = BooleanArray(w * h)
-
-        for (y in 0 until h) {
-            val my = (y * maskH) / h
-            val mRow = my * maskW
-            val pRow = y * w
-            for (x in 0 until w) {
-                val mx = (x * maskW) / w
-                if (personMask[mRow + mx] < PERSON_CONFIDENCE_THRESHOLD) continue
-                totalPersonPx++
-                if (x < personMinX) personMinX = x
-                if (x > personMaxX) personMaxX = x
-                if (y < personMinY) personMinY = y
-                if (y > personMaxY) personMaxY = y
-
-                var inFace = false
-                for (f in faceRects) {
-                    if (x in f.left..f.right && y in f.top..f.bottom) {
-                        inFace = true
-                        break
-                    }
-                }
-                if (inFace) continue
-
-                if (isSkinTonePixel(pixels[pRow + x])) {
-                    exposedSkinPx++
-                    skinMask[pRow + x] = true
-                    if (x < skinMinX) skinMinX = x
-                    if (x > skinMaxX) skinMaxX = x
-                    if (y < skinMinY) skinMinY = y
-                    if (y > skinMaxY) skinMaxY = y
-                }
-            }
-        }
-
-        val minPersonFrac = if (isExactPhotoContainer) strictness.minBoxFraction else strictness.minBoxFraction * 0.45f
-        val personFrac = totalPersonPx.toFloat() / (w * h).coerceAtLeast(1)
-        if (personFrac < minPersonFrac || totalPersonPx == 0) {
-            return null
-        }
-
-        val bodySkinRatioOfPerson = exposedSkinPx.toFloat() / totalPersonPx.toFloat()
-        val bodySkinRatioOfRegion = exposedSkinPx.toFloat() / (w * h).toFloat()
-        val minRegionSkin = if (isExactPhotoContainer) 0.008f else 0.004f
-
-        val isQuestionable = bodySkinRatioOfPerson >= strictness.skinThreshold &&
-            bodySkinRatioOfRegion >= minRegionSkin
-        if (!isQuestionable && filterMode != VisualFilterMode.BLOCK_ALL_PHOTOS) {
+        if (!eval.isQuestionable && filterMode != VisualFilterMode.BLOCK_ALL_PHOTOS) {
             return null
         }
 
@@ -295,7 +295,7 @@ class RegularAppPhotoAnalyzer {
 
         val fillColor = when (patchStyle) {
             PatchStyle.SOLID_BLACK -> Color.BLACK
-            PatchStyle.COLOR_MATCHED_SOLID -> sampleClothingColor(pixels, w, h, personMask, maskW, maskH, skinMask)
+            PatchStyle.COLOR_MATCHED_SOLID -> sampleClothingColor(pixels, w, h, personMask, maskW, maskH, eval.violatingSkinMask)
             PatchStyle.FROSTED_BLUR -> Color.rgb(22, 28, 40)
         }
 
@@ -305,14 +305,13 @@ class RegularAppPhotoAnalyzer {
                 val targetScreenRect = if (isExactPhotoContainer) {
                     Rect(regionOnScreen)
                 } else {
-                    // Tightly enclose the ML person silhouette with modest margin so surrounding text/whiteboards stay clear
-                    val padX = ((personMaxX - personMinX) * 0.14f).toInt().coerceAtLeast(8)
-                    val padY = ((personMaxY - personMinY) * 0.10f).toInt().coerceAtLeast(8)
+                    val padX = ((eval.personMaxX - eval.personMinX) * 0.16f).toInt().coerceAtLeast(10)
+                    val padY = ((eval.personMaxY - eval.personMinY) * 0.12f).toInt().coerceAtLeast(10)
                     Rect(
-                        regionOnScreen.left + ((personMinX - padX).coerceAtLeast(0) * scaleX).toInt(),
-                        regionOnScreen.top + ((personMinY - padY).coerceAtLeast(0) * scaleY).toInt(),
-                        regionOnScreen.left + ((personMaxX + padX).coerceAtMost(w) * scaleX).toInt(),
-                        regionOnScreen.top + ((personMaxY + padY).coerceAtMost(h) * scaleY).toInt()
+                        regionOnScreen.left + ((eval.personMinX - padX).coerceAtLeast(0) * scaleX).toInt(),
+                        regionOnScreen.top + ((eval.personMinY - padY).coerceAtLeast(0) * scaleY).toInt(),
+                        regionOnScreen.left + ((eval.personMaxX + padX).coerceAtMost(w) * scaleX).toInt(),
+                        regionOnScreen.top + ((eval.personMaxY + padY).coerceAtMost(h) * scaleY).toInt()
                     )
                 }
                 OverlayMaskPatch(
@@ -324,23 +323,22 @@ class RegularAppPhotoAnalyzer {
             }
 
             VisualFilterMode.SKIN_FILTERING -> {
-                // Build tight horizontal strip sub-rects strictly over exposed body skin inside the ML person mask
                 val strips = buildSkinStripRects(
-                    skinMask = skinMask,
+                    skinMask = eval.violatingSkinMask,
                     w = w,
                     h = h,
-                    minY = skinMinY,
-                    maxY = skinMaxY,
+                    minY = eval.skinMinY,
+                    maxY = eval.skinMaxY,
                     regionOnScreen = regionOnScreen,
                     scaleX = scaleX,
                     scaleY = scaleY
                 )
                 if (strips.isEmpty()) return null
                 val bounding = Rect(
-                    regionOnScreen.left + (skinMinX * scaleX).toInt(),
-                    regionOnScreen.top + (skinMinY * scaleY).toInt(),
-                    regionOnScreen.left + ((skinMaxX + 1) * scaleX).toInt(),
-                    regionOnScreen.top + ((skinMaxY + 1) * scaleY).toInt()
+                    regionOnScreen.left + (eval.skinMinX * scaleX).toInt(),
+                    regionOnScreen.top + (eval.skinMinY * scaleY).toInt(),
+                    regionOnScreen.left + ((eval.skinMaxX + 1) * scaleX).toInt(),
+                    regionOnScreen.top + ((eval.skinMaxY + 1) * scaleY).toInt()
                 )
                 OverlayMaskPatch(
                     screenRect = bounding,
@@ -369,7 +367,6 @@ class RegularAppPhotoAnalyzer {
 
         while (y <= endY) {
             val y2 = min(y + bandHeight, endY + 1)
-            // Find contiguous horizontal runs of exposed skin in this band
             var runStart = -1
             for (x in 0..w) {
                 var hasSkin = false
@@ -386,7 +383,7 @@ class RegularAppPhotoAnalyzer {
                 } else if (!hasSkin && runStart >= 0) {
                     val runLen = x - runStart
                     if (runLen >= 3) {
-                        val padPx = 4
+                        val padPx = 5
                         out.add(
                             Rect(
                                 (regionOnScreen.left + (runStart * scaleX).toInt() - padPx).coerceAtLeast(regionOnScreen.left),
@@ -408,11 +405,12 @@ class RegularAppPhotoAnalyzer {
         pixels: IntArray,
         w: Int,
         h: Int,
-        personMask: FloatArray,
+        personMask: FloatArray?,
         maskW: Int,
         maskH: Int,
         skinMask: BooleanArray
     ): Int {
+        if (personMask == null || maskW <= 0 || maskH <= 0) return Color.rgb(22, 28, 40)
         var rSum = 0L
         var gSum = 0L
         var bSum = 0L
@@ -425,7 +423,7 @@ class RegularAppPhotoAnalyzer {
                 val y = i / w
                 val mx = (x * maskW) / w
                 val my = (y * maskH) / h
-                if (personMask[my * maskW + mx] >= PERSON_CONFIDENCE_THRESHOLD) {
+                if (personMask[my * maskW + mx] >= TzniusAnatomyAnalyzer.PERSON_CONFIDENCE_THRESHOLD) {
                     val c = pixels[i]
                     val r = (c shr 16) and 0xFF
                     val g = (c shr 8) and 0xFF
@@ -461,31 +459,24 @@ class RegularAppPhotoAnalyzer {
         return if (r - l >= 48 && b - t >= 48) Rect(l, t, r, b) else null
     }
 
-    internal fun isSkinTonePixel(color: Int): Boolean {
-        val r = (color shr 16) and 0xFF
-        val g = (color shr 8) and 0xFF
-        val b = color and 0xFF
-        if (r < 68 || g < 34 || b < 18) return false
-        if (r <= g || r <= b) return false
-        if (r - g < 8 || r - b < 14) return false
-        val maxC = max(r, max(g, b))
-        val minC = min(r, min(g, b))
-        val chroma = maxC - minC
-        if (chroma < 14) return false
-        if (chroma * 100 < maxC * 11 || chroma * 100 > maxC * 76) return false
-        val y = (299 * r + 587 * g + 114 * b) / 1000
-        val cb = 128 + (-169 * r - 331 * g + 500 * b) / 1000
-        val cr = 128 + (500 * r - 419 * g - 81 * b) / 1000
-        return y in 48..246 && cb in 76..129 && cr in 131..178
+    private fun rectOverlapRatio(a: Rect, b: Rect): Float {
+        val interL = max(a.left, b.left)
+        val interT = max(a.top, b.top)
+        val interR = min(a.right, b.right)
+        val interB = min(a.bottom, b.bottom)
+        if (interR <= interL || interB <= interT) return 0f
+        val interArea = (interR - interL).toFloat() * (interB - interT).toFloat()
+        val minArea = min(a.width() * a.height(), b.width() * b.height()).coerceAtLeast(1).toFloat()
+        return interArea / minArea
     }
 
     fun close() {
+        runCatching { poseDetector?.close() }
         runCatching { selfieSegmenter?.close() }
         runCatching { faceDetector?.close() }
     }
 
     companion object {
         private const val TAG = "RegularAppPhotoAnalyzer"
-        private const val PERSON_CONFIDENCE_THRESHOLD = 0.60f
     }
 }

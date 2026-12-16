@@ -16,8 +16,8 @@ android {
     applicationId = "com.scriptedgenius.tzniusguard"
     minSdk = 24
     targetSdk = 36
-    versionCode = 15
-    versionName = "2.1.3"
+    versionCode = 16
+    versionName = "2.2"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -132,6 +132,7 @@ dependencies {
   // implementation(libs.mlkit.text.recognition)
   implementation(libs.mlkit.segmentation.selfie)
   implementation(libs.mlkit.face.detection)
+  implementation(libs.mlkit.pose.detection)
   // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
   // implementation(libs.play.services.location)

@@ -1,0 +1,4 @@
+Build 16 (v2.2):
+- Added on-device ML Kit Pose Detection (33 body landmarks) for exact anatomical Tznius rules: faces, forearms below elbows, and lower calves below mid-calf stay visible; female upper arms above elbows, below neckline, and legs above mid-calf are covered/removed; male filtering restricts only to the underwear zone
+- Added Chrome HTML <img> accessibility node extraction and multi-zone scanning so webpage photos are no longer missed
+- Fixed scrolling protection with live scroll-delta mask tracking, instant pre-cover of newly scrolling-in photo frames, and non-starving continuous scanning

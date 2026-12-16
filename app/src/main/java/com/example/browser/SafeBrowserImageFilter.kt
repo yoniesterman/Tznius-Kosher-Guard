@@ -12,11 +12,16 @@ import android.util.LruCache
 import com.example.data.model.PatchStyle
 import com.example.data.model.VisionStrictness
 import com.example.data.model.VisualFilterMode
+import com.example.vision.PoseSnapshot
+import com.example.vision.TzniusAnatomyAnalyzer
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
+import com.google.mlkit.vision.pose.PoseDetection
+import com.google.mlkit.vision.pose.PoseDetector
+import com.google.mlkit.vision.pose.defaults.PoseDetectorOptions
 import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.Segmenter
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
@@ -54,6 +59,15 @@ class SafeBrowserImageFilter {
         .followRedirects(true)
         .build()
 
+    private val poseDetector: PoseDetector? = runCatching {
+        val opts = PoseDetectorOptions.Builder()
+            .setDetectorMode(PoseDetectorOptions.SINGLE_IMAGE_MODE)
+            .build()
+        PoseDetection.getClient(opts)
+    }.onFailure { err ->
+        Log.w(TAG, "ML Kit PoseDetector unavailable: ${err.message}")
+    }.getOrNull()
+
     private val selfieSegmenter: Segmenter? = runCatching {
         val opts = SelfieSegmenterOptions.Builder()
             .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
@@ -66,7 +80,7 @@ class SafeBrowserImageFilter {
     private val faceDetector: FaceDetector? = runCatching {
         val opts = FaceDetectorOptions.Builder()
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-            .setMinFaceSize(0.08f)
+            .setMinFaceSize(0.05f)
             .build()
         FaceDetection.getClient(opts)
     }.onFailure { err ->
@@ -202,57 +216,58 @@ class SafeBrowserImageFilter {
         val h = bitmap.height
         if (w < 32 || h < 32) return null
 
-        val segmenter = selfieSegmenter
-        val detector = faceDetector
-        if (segmenter == null) return null
-
         val inputImage = InputImage.fromBitmap(bitmap, 0)
-        val segMask = runCatching {
-            Tasks.await(segmenter.process(inputImage), 3, TimeUnit.SECONDS)
-        }.getOrNull() ?: return null
 
-        val maskW = segMask.width
-        val maskH = segMask.height
-        val maskBuf = segMask.buffer
-        maskBuf.rewind()
+        // 1. Run ML Kit Pose Detection (33 anatomical landmarks)
+        val poseSnapshot = poseDetector?.let { detector ->
+            runCatching {
+                val pose = Tasks.await(detector.process(inputImage), 2, TimeUnit.SECONDS)
+                PoseSnapshot.fromMlKitPose(pose)
+            }.getOrNull()
+        }
 
-        val maskPixelCount = maskW * maskH
-        val personConfidence = FloatArray(maskPixelCount)
-        var personPixels = 0
-        for (i in 0 until maskPixelCount) {
-            val conf = maskBuf.float
-            personConfidence[i] = conf
-            if (conf >= PERSON_CONFIDENCE_THRESHOLD) {
-                personPixels++
+        // 2. Run ML Kit Selfie Segmentation
+        var personConfidence: FloatArray? = null
+        var maskW = 0
+        var maskH = 0
+        selfieSegmenter?.let { seg ->
+            val segMask = runCatching {
+                Tasks.await(seg.process(inputImage), 2, TimeUnit.SECONDS)
+            }.getOrNull()
+            if (segMask != null) {
+                maskW = segMask.width
+                maskH = segMask.height
+                val maskBuf = segMask.buffer
+                maskBuf.rewind()
+                val arr = FloatArray(maskW * maskH)
+                for (i in arr.indices) {
+                    arr[i] = maskBuf.float
+                }
+                personConfidence = arr
             }
         }
 
-        val personFraction = personPixels.toFloat() / maskPixelCount.coerceAtLeast(1)
-        // Neural network says NO human person in this image -> logo, whiteboard, chart, building, landscape!
-        if (personFraction < strictness.minBoxFraction) {
-            return null
-        }
-
-        // Detect human faces so we can distinguish exposed body skin from a modest face portrait
+        // 3. Detect human faces (faces are ALWAYS okay + beard cue)
         val faceRects = mutableListOf<Rect>()
-        if (detector != null) {
+        faceDetector?.let { detector ->
             val faces = runCatching {
                 Tasks.await(detector.process(inputImage), 2, TimeUnit.SECONDS)
             }.getOrNull().orEmpty()
             for (face in faces) {
                 val box = face.boundingBox
-                // Slightly pad face box vertically for chin/forehead so standard modest headshots stay clean
-                val padX = (box.width() * 0.10f).toInt()
-                val padY = (box.height() * 0.12f).toInt()
                 faceRects.add(
                     Rect(
-                        (box.left - padX).coerceIn(0, w),
-                        (box.top - padY).coerceIn(0, h),
-                        (box.right + padX).coerceIn(0, w),
-                        (box.bottom + padY).coerceIn(0, h)
+                        box.left.coerceIn(0, w),
+                        box.top.coerceIn(0, h),
+                        box.right.coerceIn(0, w),
+                        box.bottom.coerceIn(0, h)
                     )
                 )
             }
+        }
+
+        if (poseSnapshot == null && faceRects.isEmpty() && personConfidence == null) {
+            return null
         }
 
         val pixels = IntArray(w * h)
@@ -266,6 +281,7 @@ class SafeBrowserImageFilter {
             maskW = maskW,
             maskH = maskH,
             faceRects = faceRects,
+            pose = poseSnapshot,
             filterMode = filterMode,
             strictness = strictness,
             patchStyle = patchStyle
@@ -273,66 +289,41 @@ class SafeBrowserImageFilter {
     }
 
     /**
-     * Pure deterministic pixel evaluator (unit-testable without native TFLite runtime) that takes
-     * a neural-network person confidence mask + face boxes and either removes the entire photo or
-     * paints 100% solid opaque clothing-matched pixels strictly onto exposed body skin inside the person.
+     * Pure deterministic pixel evaluator (unit-testable without native TFLite runtime) that applies
+     * [TzniusAnatomyAnalyzer] and either removes the entire photo or paints 100% solid opaque
+     * modesty covers strictly onto exposed skin in forbidden anatomical zones.
      */
     internal fun evaluatePersonMaskAndBuildOutput(
         pixels: IntArray,
         w: Int,
         h: Int,
-        personMask: FloatArray,
+        personMask: FloatArray?,
         maskW: Int,
         maskH: Int,
         faceRects: List<Rect>,
         filterMode: VisualFilterMode,
         strictness: VisionStrictness,
-        patchStyle: PatchStyle
+        patchStyle: PatchStyle,
+        pose: PoseSnapshot? = null
     ): FilteredImageResponse? {
-        var totalPersonPx = 0
-        var exposedBodySkinPx = 0
-        val skinPixelMask = BooleanArray(w * h)
+        val eval = TzniusAnatomyAnalyzer.evaluateAnatomy(
+            pixels = pixels,
+            w = w,
+            h = h,
+            personMask = personMask,
+            maskW = maskW,
+            maskH = maskH,
+            faceRects = faceRects,
+            pose = pose,
+            strictness = strictness,
+            isExactPhotoContainer = true
+        )
 
-        for (y in 0 until h) {
-            val my = (y * maskH) / h
-            val maskRowOff = my * maskW
-            val rowOff = y * w
-            for (x in 0 until w) {
-                val mx = (x * maskW) / w
-                if (personMask[maskRowOff + mx] < PERSON_CONFIDENCE_THRESHOLD) continue
-                totalPersonPx++
-
-                // Skip pixels inside a detected modest face bounding box
-                var inFace = false
-                for (f in faceRects) {
-                    if (x in f.left..f.right && y in f.top..f.bottom) {
-                        inFace = true
-                        break
-                    }
-                }
-                if (inFace) continue
-
-                val px = pixels[rowOff + x]
-                if (isSkinTonePixel(px)) {
-                    exposedBodySkinPx++
-                    skinPixelMask[rowOff + x] = true
-                }
-            }
-        }
-
-        val personFraction = totalPersonPx.toFloat() / (w * h).coerceAtLeast(1)
-        if (personFraction < strictness.minBoxFraction || totalPersonPx == 0) {
+        if (!eval.isQuestionable) {
             return null
         }
 
-        val bodySkinRatioOfPerson = exposedBodySkinPx.toFloat() / totalPersonPx.toFloat()
-        val bodySkinRatioOfImage = exposedBodySkinPx.toFloat() / (w * h).toFloat()
-
-        // Must exceed strictness threshold inside the ML-detected human person
-        val isQuestionable = bodySkinRatioOfPerson >= strictness.skinThreshold && bodySkinRatioOfImage >= 0.008f
-        if (!isQuestionable) {
-            return null
-        }
+        val skinPixelMask = eval.violatingSkinMask
 
         return when (filterMode) {
             VisualFilterMode.REMOVE_QUESTIONABLE_PHOTOS,
@@ -347,7 +338,7 @@ class SafeBrowserImageFilter {
                     bytes = png,
                     mimeType = "image/png",
                     wasModified = true,
-                    reason = "ML Person Shield removed questionable photo (${(bodySkinRatioOfPerson * 100).toInt()}% body skin)"
+                    reason = eval.reason
                 )
             }
 
@@ -417,11 +408,12 @@ class SafeBrowserImageFilter {
         pixels: IntArray,
         w: Int,
         h: Int,
-        personMask: FloatArray,
+        personMask: FloatArray?,
         maskW: Int,
         maskH: Int,
         skinMask: BooleanArray
     ): Int {
+        if (personMask == null || maskW <= 0 || maskH <= 0) return Color.rgb(22, 28, 40)
         var rSum = 0L
         var gSum = 0L
         var bSum = 0L
@@ -549,6 +541,7 @@ class SafeBrowserImageFilter {
     }
 
     fun close() {
+        runCatching { poseDetector?.close() }
         runCatching { selfieSegmenter?.close() }
         runCatching { faceDetector?.close() }
         imageCache.evictAll()
