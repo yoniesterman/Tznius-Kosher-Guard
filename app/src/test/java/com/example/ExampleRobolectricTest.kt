@@ -1090,4 +1090,183 @@ class ExampleRobolectricTest {
         overlay.shiftMasksBy(dx = 0, dy = -800, screenWidth = 1080, screenHeight = 2400)
         assertEquals(0, overlay.currentPhotoMaskRects().size)
     }
+
+    @Test
+    fun `multi-person photo with bearded man and woman keeps FEMALE_OR_UNKNOWN fail-safe profile`() {
+        val w = 220
+        val h = 240
+        val skinColor = android.graphics.Color.rgb(218, 170, 140)
+        val beardColor = android.graphics.Color.rgb(32, 24, 20)
+        val bgColor = android.graphics.Color.rgb(244, 246, 250)
+        val pixels = IntArray(w * h) { bgColor }
+        val personMask = FloatArray(w * h) { 0f }
+
+        val maleFace = android.graphics.Rect(24, 20, 74, 72)
+        val femaleFace = android.graphics.Rect(136, 20, 186, 72)
+
+        // Paint two people side by side
+        for (y in 20..220) {
+            for (x in 16..84) {
+                personMask[y * w + x] = 0.95f
+                pixels[y * w + x] = skinColor
+            }
+            for (x in 128..196) {
+                personMask[y * w + x] = 0.95f
+                pixels[y * w + x] = skinColor
+            }
+        }
+        // Dark beard ONLY on maleFace lower jaw
+        for (y in 54..70) {
+            for (x in 30..68) {
+                pixels[y * w + x] = beardColor
+            }
+        }
+
+        // Mixed group (1 bearded male + 1 female) MUST NOT downgrade to CLEARLY_MALE!
+        val mixedProfile = com.example.vision.TzniusAnatomyAnalyzer.estimateSubjectProfile(
+            pixels = pixels,
+            w = w,
+            h = h,
+            personMask = personMask,
+            maskW = w,
+            maskH = h,
+            faceRects = listOf(maleFace, femaleFace),
+            pose = null
+        )
+        assertEquals(
+            "A bearded man next to a woman must keep FEMALE_OR_UNKNOWN fail-safe",
+            com.example.vision.SubjectModestyProfile.FEMALE_OR_UNKNOWN,
+            mixedProfile
+        )
+
+        val mixedEval = com.example.vision.TzniusAnatomyAnalyzer.evaluateAnatomy(
+            pixels = pixels,
+            w = w,
+            h = h,
+            personMask = personMask,
+            maskW = w,
+            maskH = h,
+            faceRects = listOf(maleFace, femaleFace),
+            pose = null,
+            strictness = com.example.data.model.VisionStrictness.STANDARD
+        )
+        assertEquals(com.example.vision.SubjectModestyProfile.FEMALE_OR_UNKNOWN, mixedEval.profile)
+        assertTrue("Exposed skin on mixed-gender group must still be flagged", mixedEval.isQuestionable)
+
+        // When EVERY face in a multi-person frame has a confirmed beard -> CLEARLY_MALE is allowed
+        val allMalePixels = pixels.copyOf()
+        for (y in 54..70) {
+            for (x in 142..180) {
+                allMalePixels[y * w + x] = beardColor
+            }
+        }
+        val allMaleProfile = com.example.vision.TzniusAnatomyAnalyzer.estimateSubjectProfile(
+            pixels = allMalePixels,
+            w = w,
+            h = h,
+            personMask = personMask,
+            maskW = w,
+            maskH = h,
+            faceRects = listOf(maleFace, femaleFace),
+            pose = null
+        )
+        assertEquals(
+            "Multi-person frame where every face is confirmed male may use CLEARLY_MALE",
+            com.example.vision.SubjectModestyProfile.CLEARLY_MALE,
+            allMaleProfile
+        )
+    }
+
+    @Test
+    fun `pure silhouette fallback catches medium-shot person at 6 percent image area and 0_50 confidence`() {
+        val w = 200
+        val h = 200
+        val bgColor = android.graphics.Color.rgb(240, 244, 248)
+        val skinColor = android.graphics.Color.rgb(218, 170, 140)
+        val pixels = IntArray(w * h) { bgColor }
+        val personMask = FloatArray(w * h) { 0.02f }
+
+        // Medium-shot / feed-card figure occupying 6.25% of the image (50x50 inside 200x200)
+        // with confidence 0.50f (above 0.48f fallback cutoff, previously missed by 0.62f & 16% cutoffs!)
+        for (y in 70 until 120) {
+            for (x in 75 until 125) {
+                personMask[y * w + x] = 0.50f
+                pixels[y * w + x] = skinColor
+            }
+        }
+
+        val eval = com.example.vision.TzniusAnatomyAnalyzer.evaluateAnatomy(
+            pixels = pixels,
+            w = w,
+            h = h,
+            personMask = personMask,
+            maskW = w,
+            maskH = h,
+            faceRects = emptyList(),
+            pose = null,
+            strictness = com.example.data.model.VisionStrictness.STANDARD,
+            isExactPhotoContainer = true
+        )
+        assertTrue(
+            "Pure silhouette fallback must detect medium-shot person occupying ~6% at 0.50 confidence",
+            eval.isQuestionable
+        )
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun `third-party app fallback viewport triggers scanning and overlay notifies onMasksDrawnListener`() {
+        // Compose / Litho third-party app with zero explicit ImageView nodes -> produces fallbackScanViewport
+        val composeNodes = listOf(
+            com.example.accessibility.AccessibilityNodeSnapshot(
+                className = "android.view.View",
+                viewIdResourceName = "",
+                text = "Feed item",
+                contentDescription = "",
+                boundsInScreen = android.graphics.Rect(0, 200, 1080, 1800)
+            )
+        )
+        val result = com.example.accessibility.AccessibilityTreePolicyEngine.evaluateTree(
+            packageName = "com.instagram.android",
+            nodes = composeNodes,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            density = 3f,
+            settings = com.example.security.GuardSettingsSnapshot(),
+            isAdminUnlocked = false
+        )
+        assertTrue(
+            "Third-party social/Compose apps without explicit ImageViews must expose fallbackScanViewport",
+            result.hasInspectableMediaOrViewport
+        )
+        org.junit.Assert.assertNotNull(result.fallbackScanViewport)
+
+        // Verify AccessibilityOverlayView fires onMasksDrawnListener when rendering non-empty masks
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val overlay = com.example.accessibility.AccessibilityOverlayView(context)
+        overlay.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(200, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(200, android.view.View.MeasureSpec.EXACTLY)
+        )
+        overlay.layout(0, 0, 200, 200)
+
+        var drawnCallbacks = 0
+        overlay.onMasksDrawnListener = { count ->
+            if (count > 0) drawnCallbacks++
+        }
+        overlay.updatePhotoMasks(
+            masks = listOf(
+                com.example.accessibility.OverlayMaskPatch(
+                    screenRect = android.graphics.Rect(20, 20, 140, 140),
+                    fillColor = android.graphics.Color.BLACK,
+                    isFullPhotoRemoval = true
+                )
+            ),
+            style = com.example.data.model.PatchStyle.SOLID_BLACK
+        )
+        val bmp = android.graphics.Bitmap.createBitmap(200, 200, android.graphics.Bitmap.Config.ARGB_8888)
+        overlay.draw(android.graphics.Canvas(bmp))
+        assertEquals("Overlay onDraw must fire diagnostic callback once per drawn mask batch", 1, drawnCallbacks)
+        bmp.recycle()
+    }
 }

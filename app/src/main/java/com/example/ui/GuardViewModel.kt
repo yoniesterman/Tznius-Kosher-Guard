@@ -27,6 +27,7 @@ import com.example.security.GuardDeviceAdminReceiver
 import com.example.security.GuardSettingsSnapshot
 import com.example.security.KidProofLockdownStatus
 import com.example.accessibility.TzniusAccessibilityShieldService
+import com.example.accessibility.VisionPipelineDiagnostics
 import com.example.security.PinUnlockResult
 import com.example.security.TamperAlertManager
 import com.example.vpn.TzniusVpnService
@@ -53,6 +54,7 @@ data class GuardUiState(
     val installedApps: List<InstalledAppInfo> = emptyList(),
     val activityLogs: List<ActivityLogEntity> = emptyList(),
     val privateBackups: List<BackupFileSummary> = emptyList(),
+    val visionDiagnostics: VisionPipelineDiagnostics = VisionPipelineDiagnostics(),
     val statusBannerMessage: String? = null
 ) {
     val isDeviceAdminActive: Boolean get() = lockdownStatus.isAdminActive
@@ -93,7 +95,8 @@ class GuardViewModel(application: Application) : AndroidViewModel(application) {
 
     private data class ExtrasFlows(
         val bannerMessage: String?,
-        val downtimeActive: Boolean
+        val downtimeActive: Boolean,
+        val visionDiagnostics: VisionPipelineDiagnostics
     )
 
     init {
@@ -132,9 +135,10 @@ class GuardViewModel(application: Application) : AndroidViewModel(application) {
 
             val extrasFlow = combine(
                 _bannerMessage,
-                DowntimeScheduler.isDowntimeActiveFlow
-            ) { msg, downtime ->
-                ExtrasFlows(msg, downtime)
+                DowntimeScheduler.isDowntimeActiveFlow,
+                TzniusAccessibilityShieldService.diagnosticsFlow
+            ) { msg, downtime, diag ->
+                ExtrasFlows(msg, downtime, diag)
             }
 
             combine(
@@ -161,6 +165,7 @@ class GuardViewModel(application: Application) : AndroidViewModel(application) {
                     installedApps = data.apps,
                     activityLogs = data.logs,
                     privateBackups = data.backups,
+                    visionDiagnostics = extras.visionDiagnostics,
                     statusBannerMessage = extras.bannerMessage
                 )
             }.collect { newState ->
@@ -211,6 +216,11 @@ class GuardViewModel(application: Application) : AndroidViewModel(application) {
 
     fun showInfoBanner(message: String) {
         _bannerMessage.value = message
+    }
+
+    fun resetVisionDiagnostics() {
+        TzniusAccessibilityShieldService.resetDiagnostics()
+        postBanner("Vision pipeline counters reset")
     }
 
     private fun postBanner(message: String) {

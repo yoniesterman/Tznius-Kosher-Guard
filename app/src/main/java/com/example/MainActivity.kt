@@ -496,7 +496,8 @@ private fun TzniusGuardRoot(
                                 onRequestUnlockDialog = { showUnlockDialog = true },
                                 onRelockNow = { viewModel.relockImmediately() },
                                 onChromeDnsAckChange = { viewModel.setChromeDnsAcknowledged(it) },
-                                onNavigateToActivity = { activeTab = GuardTab.ACTIVITY }
+                                onNavigateToActivity = { activeTab = GuardTab.ACTIVITY },
+                                onResetVisionDiagnostics = { viewModel.resetVisionDiagnostics() }
                             )
 
                             GuardTab.RULES -> RulesScreen(

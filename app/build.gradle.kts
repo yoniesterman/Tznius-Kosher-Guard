@@ -16,8 +16,8 @@ android {
     applicationId = "com.scriptedgenius.tzniusguard"
     minSdk = 24
     targetSdk = 36
-    versionCode = 17
-    versionName = "2.2.1"
+    versionCode = 18
+    versionName = "2.2.2"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -78,6 +78,10 @@ android {
     includeInApk = false
     includeInBundle = true
   }
+  androidResources {
+    // Keep bundled ML Kit .tflite model weights uncompressed for immediate sideloaded mmap loading
+    noCompress += listOf("tflite", "lite")
+  }
 }
 
 // Configure the Secrets Gradle Plugin to use .env and .env.example files
@@ -130,6 +134,7 @@ dependencies {
   // implementation(libs.logging.interceptor)
   // implementation(libs.mediapipe.tasks.vision)
   // implementation(libs.mlkit.text.recognition)
+  // Bundled on-device ML Kit variants (full .tflite weights packaged in APK — no Play Services download needed)
   implementation(libs.mlkit.segmentation.selfie)
   implementation(libs.mlkit.face.detection)
   implementation(libs.mlkit.pose.detection)

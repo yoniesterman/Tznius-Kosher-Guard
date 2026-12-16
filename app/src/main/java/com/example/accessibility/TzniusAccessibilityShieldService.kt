@@ -15,6 +15,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Toast
 import com.example.TzniusGuardApp
 import com.example.data.model.ActivityEventType
@@ -40,6 +41,18 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
+data class VisionPipelineDiagnostics(
+    val screenshotsCaptured: Long = 0L,
+    val imagesEvaluated: Long = 0L,
+    val poseOrSegmentationHits: Long = 0L,
+    val overlaysDrawn: Long = 0L,
+    val activePackage: String = "",
+    val lastCaptureAtMillis: Long = 0L,
+    val lastErrorMessage: String? = null,
+    val lastErrorAtMillis: Long = 0L,
+    val mlModelsReady: Boolean = false
+)
+
 /**
  * TAG-grade event-driven System-Wide Accessibility Shield for regular Android apps.
  *
@@ -53,7 +66,7 @@ import kotlin.math.min
  *        covers in real time with scrolling photos (never clears covers while scrolling!)
  *     2. Instant pre-cover of newly scrolling-in unverified photo frames (never hides clean text
  *        or already-verified clean photos)
- *     3. Non-starving periodic mid-scroll scans + post-capture scroll-delta compensation
+ *     3. Non-starving periodic mid-scroll & content scans + post-capture scroll-delta compensation
  * - Instant native WhatsApp Muse AI auto-close & Channels/Updates tab redirect
  */
 class TzniusAccessibilityShieldService : AccessibilityService() {
@@ -78,6 +91,7 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
     private val lastKnownScrollY = AtomicInteger(-1)
     private val lastScrollTreeCheckAtMs = AtomicLong(0L)
     private val isPeriodicScrollScanQueued = AtomicBoolean(false)
+    private val isPeriodicContentScanQueued = AtomicBoolean(false)
 
     // Verified clean photo rects (shifted with scroll so clean photos aren't re-covered while scrolling)
     private val verifiedCleanRectsLock = Any()
@@ -89,6 +103,7 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
     private val lastGlobalActionAtMs = AtomicLong(0L)
     private val lastPhotoLogAtMs = AtomicLong(0L)
     private val lastUiLogAtMs = AtomicLong(0L)
+    private val lastErrorLogAtMs = AtomicLong(0L)
 
     private val pendingSettleScanRunnable = Runnable {
         triggerEventDrivenPhotoScan()
@@ -99,10 +114,26 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
         triggerEventDrivenPhotoScan()
     }
 
+    private val periodicContentScanRunnable = Runnable {
+        isPeriodicContentScanQueued.set(false)
+        triggerEventDrivenPhotoScan()
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         _isRunningFlow.value = true
-        photoAnalyzer = RegularAppPhotoAnalyzer()
+        val analyzer = RegularAppPhotoAnalyzer()
+        photoAnalyzer = analyzer
+        updateDiagnostics {
+            it.copy(
+                mlModelsReady = analyzer.areAllModelsReady,
+                lastErrorMessage = analyzer.mlInitError ?: it.lastErrorMessage,
+                lastErrorAtMillis = if (analyzer.mlInitError != null) System.currentTimeMillis() else it.lastErrorAtMillis
+            )
+        }
+        analyzer.mlInitError?.let { err ->
+            logDiagnosticError("ML Kit Init", err)
+        }
         attachAccessibilityOverlay()
 
         val app = applicationContext as? TzniusGuardApp
@@ -127,7 +158,7 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
                 }
             }
         }
-        Log.i(TAG, "TzniusAccessibilityShieldService connected (ML Pose + Scroll-Proof Shield)")
+        Log.i(TAG, "TzniusAccessibilityShieldService connected (Bundled ML Pose + Scroll-Proof Shield, modelsReady=${analyzer.areAllModelsReady})")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -160,26 +191,28 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
             clearAllCoversAndScrollState()
         }
 
-        val dm = resources.displayMetrics
+        val (screenW, screenH) = getPhysicalScreenSize()
+        val density = resources.displayMetrics.density
         val settings = latestSettings.get()
+        updateDiagnostics { it.copy(activePackage = pkg) }
 
         // === SCROLL-PROOF HANDLING ===
         // NEVER wipe active masks on scroll! Translate them in real time, pre-cover newly entering
         // unverified photo frames, and keep non-starving periodic ML scans running during long scrolls!
         if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
-            handleScrollEvent(event, pkg, dm.widthPixels, dm.heightPixels, dm.density, settings)
+            handleScrollEvent(event, pkg, screenW, screenH, density, settings)
             return
         }
 
         // Fast (~2ms) zero-OCR UI-tree policy pass
-        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return
+        val root = resolveActiveRoot(pkg) ?: return
         val snapshots = AccessibilityTreePolicyEngine.extractSnapshots(root)
         val treeResult = AccessibilityTreePolicyEngine.evaluateTree(
             packageName = pkg,
             nodes = snapshots,
-            screenWidth = dm.widthPixels,
-            screenHeight = dm.heightPixels,
-            density = dm.density,
+            screenWidth = screenW,
+            screenHeight = screenH,
+            density = density,
             settings = settings,
             isAdminUnlocked = isAdminUnlocked.get()
         )
@@ -258,12 +291,15 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
 
         // 4. Schedule event-driven ML Kit photo inspection ONLY if this app is in VisionAppScope
         if (shouldInspectPhotosInPackage(pkg, settings.visionAppScope) &&
-            (treeResult.candidatePhotoBounds.isNotEmpty() || treeResult.hasWebViewOrBrowserCanvas)
+            treeResult.hasInspectableMediaOrViewport
         ) {
             // Pre-cover brand-new unverified explicit photo containers immediately when opening a screen
             if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                 applyPendingPhotoShields(treeResult, settings, isActivelyScrolling = false, hasScrollDelta = true)
             }
+            // Schedule BOTH a non-starving periodic scan (prevents animated apps/tickers from starving scans)
+            // and a crisp settle scan after window updates pause
+            schedulePeriodicContentScan()
             scheduleSettlePhotoScan(CONTENT_SETTLE_DEBOUNCE_MS)
         } else {
             overlayView?.clearPhotoMasks()
@@ -315,7 +351,7 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
         val now = System.currentTimeMillis()
         if (now - lastScrollTreeCheckAtMs.get() >= SCROLL_TREE_REFRESH_MS) {
             lastScrollTreeCheckAtMs.set(now)
-            val root = runCatching { rootInActiveWindow }.getOrNull()
+            val root = resolveActiveRoot(pkg)
             if (root != null) {
                 val snapshots = AccessibilityTreePolicyEngine.extractSnapshots(root)
                 val scrollTree = AccessibilityTreePolicyEngine.evaluateTree(
@@ -449,14 +485,27 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
         mainHandler.postDelayed(periodicMidScrollScanRunnable, waitMs)
     }
 
+    private fun schedulePeriodicContentScan() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        if (!isPeriodicContentScanQueued.compareAndSet(false, true)) return
+        val elapsedSinceLast = System.currentTimeMillis() - lastScreenshotAtMs.get()
+        val waitMs = (MIN_SCREENSHOT_INTERVAL_MS - elapsedSinceLast).coerceAtLeast(120L)
+        mainHandler.postDelayed(periodicContentScanRunnable, waitMs)
+    }
+
     private fun cancelPendingPhotoScans() {
         mainHandler.removeCallbacks(pendingSettleScanRunnable)
         mainHandler.removeCallbacks(periodicMidScrollScanRunnable)
+        mainHandler.removeCallbacks(periodicContentScanRunnable)
         isPeriodicScrollScanQueued.set(false)
+        isPeriodicContentScanQueued.set(false)
     }
 
     private fun triggerEventDrivenPhotoScan() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            recordDiagnosticError("Android 11+ required for Accessibility takeScreenshot()")
+            return
+        }
         val pkg = currentPackageName.get()
         if (pkg.isBlank() || pkg == applicationContext.packageName || pkg == "com.android.systemui") {
             return
@@ -464,23 +513,48 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
         val settings = latestSettings.get()
         if (!shouldInspectPhotosInPackage(pkg, settings.visionAppScope)) return
 
-        // Re-extract fresh UI tree right at scan time so photo bounds are 100% current
-        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return
-        val snapshots = AccessibilityTreePolicyEngine.extractSnapshots(root)
-        val dm = resources.displayMetrics
-        val freshTree = AccessibilityTreePolicyEngine.evaluateTree(
-            packageName = pkg,
-            nodes = snapshots,
-            screenWidth = dm.widthPixels,
-            screenHeight = dm.heightPixels,
-            density = dm.density,
-            settings = settings,
-            isAdminUnlocked = isAdminUnlocked.get()
-        )
-        latestTreeResult.set(freshTree)
-        overlayView?.updateUiMasks(freshTree.uiCoverMasks)
+        // Ensure overlay is attached before scanning
+        if (overlayView == null) {
+            attachAccessibilityOverlay()
+        }
 
-        if (freshTree.candidatePhotoBounds.isEmpty() && !freshTree.hasWebViewOrBrowserCanvas) {
+        // Re-extract fresh UI tree right at scan time so photo bounds are 100% current
+        val root = resolveActiveRoot(pkg)
+        val (screenW, screenH) = getPhysicalScreenSize()
+        val density = resources.displayMetrics.density
+        val freshTree = if (root != null) {
+            val snapshots = AccessibilityTreePolicyEngine.extractSnapshots(root)
+            AccessibilityTreePolicyEngine.evaluateTree(
+                packageName = pkg,
+                nodes = snapshots,
+                screenWidth = screenW,
+                screenHeight = screenH,
+                density = density,
+                settings = settings,
+                isAdminUnlocked = isAdminUnlocked.get()
+            ).also {
+                latestTreeResult.set(it)
+                overlayView?.updateUiMasks(it.uiCoverMasks)
+            }
+        } else {
+            // Even if an app hides its Accessibility tree momentarily, scan the main viewport
+            latestTreeResult.get().let { existing ->
+                if (existing.hasInspectableMediaOrViewport) {
+                    existing
+                } else {
+                    TreePolicyResult(
+                        fallbackScanViewport = Rect(
+                            0,
+                            (screenH * 0.08f).toInt(),
+                            screenW,
+                            (screenH * 0.94f).toInt()
+                        )
+                    )
+                }
+            }
+        }
+
+        if (!freshTree.hasInspectableMediaOrViewport) {
             overlayView?.clearPhotoMasks()
             updateLiveMaskCount()
             return
@@ -503,6 +577,9 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
                     isFullPhotoRemoval = true,
                     label = "Photo Hidden"
                 )
+            }
+            updateDiagnostics {
+                it.copy(imagesEvaluated = it.imagesEvaluated + instantPatches.size)
             }
             overlayView?.updatePhotoMasks(instantPatches, settings.patchStyle)
             updateLiveMaskCount()
@@ -538,9 +615,7 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
 
         val captureScrollX = cumulativeScrollX.get()
         val captureScrollY = cumulativeScrollY.get()
-        val dm = resources.displayMetrics
-        val screenW = dm.widthPixels
-        val screenH = dm.heightPixels
+        val (screenW, screenH) = getPhysicalScreenSize()
 
         lastScreenshotAtMs.set(System.currentTimeMillis())
         runCatching {
@@ -556,12 +631,25 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
                             var softwareBitmap: Bitmap? = null
                             try {
                                 val hwBitmap = Bitmap.wrapHardwareBuffer(hwBuffer, colorSpace)
-                                if (hwBitmap != null) {
-                                    softwareBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
-                                    hwBitmap.recycle()
+                                if (hwBitmap == null) {
+                                    recordDiagnosticError("Bitmap.wrapHardwareBuffer returned null")
+                                } else {
+                                    // Always convert HARDWARE bitmaps into software ARGB_8888 before reading pixels or ML Kit
+                                    softwareBitmap = if (hwBitmap.config == Bitmap.Config.HARDWARE ||
+                                        hwBitmap.config != Bitmap.Config.ARGB_8888
+                                    ) {
+                                        hwBitmap.copy(Bitmap.Config.ARGB_8888, false).also { hwBitmap.recycle() }
+                                    } else {
+                                        hwBitmap
+                                    }
+                                    if (softwareBitmap == null) {
+                                        recordDiagnosticError("Bitmap.copy(ARGB_8888) returned null")
+                                    }
                                 }
                             } catch (e: Exception) {
-                                Log.w(TAG, "Screenshot bitmap copy failed: ${e.message}")
+                                val msg = "Screenshot ARGB_8888 copy failed: ${e.message ?: e.javaClass.simpleName}"
+                                Log.e(TAG, msg, e)
+                                recordDiagnosticError(msg)
                             } finally {
                                 runCatching { hwBuffer.close() }
                             }
@@ -569,19 +657,51 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
                             val bmp = softwareBitmap
                             if (bmp == null) {
                                 isScreenshotInFlight.set(false)
+                                mainHandler.post {
+                                    overlayView?.clearPendingPhotoMasks()
+                                    updateLiveMaskCount()
+                                }
                                 return@execute
+                            }
+
+                            val capturedAt = System.currentTimeMillis()
+                            updateDiagnostics {
+                                it.copy(
+                                    screenshotsCaptured = it.screenshotsCaptured + 1L,
+                                    lastCaptureAtMillis = capturedAt,
+                                    activePackage = targetPkg
+                                )
                             }
 
                             try {
                                 if (currentPackageName.get() != targetPkg) return@execute
-                                val analyzer = photoAnalyzer ?: return@execute
+                                val analyzer = photoAnalyzer
+                                if (analyzer == null) {
+                                    recordDiagnosticError("PhotoAnalyzer not initialized")
+                                    return@execute
+                                }
                                 val report = analyzer.analyzeScreenshot(
                                     screenshot = bmp,
                                     treeResult = treeSnapshot,
                                     filterMode = settings.visualFilterMode,
                                     strictness = settings.visionStrictness,
-                                    patchStyle = settings.patchStyle
+                                    patchStyle = settings.patchStyle,
+                                    displayWidth = screenW,
+                                    displayHeight = screenH
                                 )
+
+                                updateDiagnostics { current ->
+                                    current.copy(
+                                        imagesEvaluated = current.imagesEvaluated + report.imagesEvaluated.toLong(),
+                                        poseOrSegmentationHits = current.poseOrSegmentationHits + report.poseOrSegmentationHits.toLong(),
+                                        mlModelsReady = analyzer.areAllModelsReady,
+                                        lastErrorMessage = report.lastError ?: current.lastErrorMessage,
+                                        lastErrorAtMillis = if (report.lastError != null) System.currentTimeMillis() else current.lastErrorAtMillis
+                                    )
+                                }
+                                if (report.lastError != null) {
+                                    logDiagnosticError("ML Vision Analysis", report.lastError)
+                                }
 
                                 // Compensate for any scroll movement that occurred during ML inference!
                                 val driftX = cumulativeScrollX.get() - captureScrollX
@@ -614,6 +734,10 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
                                         details = "Covered ${compensatedPatches.size} restricted photo region(s) in $targetPkg"
                                     )
                                 }
+                            } catch (e: Exception) {
+                                val msg = "Screenshot analysis crashed: ${e.message ?: e.javaClass.simpleName}"
+                                Log.e(TAG, msg, e)
+                                recordDiagnosticError(msg)
                             } finally {
                                 bmp.recycle()
                                 isScreenshotInFlight.set(false)
@@ -630,6 +754,9 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
                         if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
                             scheduleSettlePhotoScan(MIN_SCREENSHOT_INTERVAL_MS)
                         } else {
+                            val errLabel = screenshotErrorCodeToString(errorCode)
+                            Log.w(TAG, "takeScreenshot onFailure: $errLabel (code=$errorCode)")
+                            recordDiagnosticError("Capture failed: $errLabel")
                             overlayView?.clearPendingPhotoMasks()
                             updateLiveMaskCount()
                         }
@@ -640,7 +767,9 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
             overlayView?.visibility = View.VISIBLE
             overlayView?.clearPendingPhotoMasks()
             isScreenshotInFlight.set(false)
-            Log.w(TAG, "takeScreenshot failed: ${err.message}")
+            val msg = "takeScreenshot exception: ${err.message ?: err.javaClass.simpleName}"
+            Log.e(TAG, msg, err)
+            recordDiagnosticError(msg)
         }
     }
 
@@ -680,11 +809,49 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
         return false
     }
 
+    private fun getPhysicalScreenSize(): Pair<Int, Int> {
+        val wm = windowManager ?: (getSystemService(WINDOW_SERVICE) as? WindowManager)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+            val bounds = runCatching { wm.maximumWindowMetrics.bounds }.getOrNull()
+            if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                return bounds.width() to bounds.height()
+            }
+        }
+        val dm = resources.displayMetrics
+        return dm.widthPixels to dm.heightPixels
+    }
+
+    private fun resolveActiveRoot(targetPkg: String): AccessibilityNodeInfo? {
+        val primary = runCatching { rootInActiveWindow }.getOrNull()
+        if (primary != null) {
+            val primaryPkg = runCatching { primary.packageName?.toString() }.getOrNull()
+            if (primaryPkg == null || primaryPkg == targetPkg) {
+                return primary
+            }
+        }
+        val allWindows = runCatching { windows }.getOrNull().orEmpty()
+        for (win in allWindows) {
+            if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val root = runCatching { win.root }.getOrNull() ?: continue
+            val rootPkg = runCatching { root.packageName?.toString() }.getOrNull()
+            if (rootPkg == targetPkg) {
+                return root
+            }
+        }
+        return primary
+    }
+
     private fun attachAccessibilityOverlay() {
         if (overlayView != null) return
         val wm = getSystemService(WINDOW_SERVICE) as? WindowManager ?: return
         windowManager = wm
-        val view = AccessibilityOverlayView(this)
+        val view = AccessibilityOverlayView(this).apply {
+            onMasksDrawnListener = { drawnCount ->
+                if (drawnCount > 0) {
+                    updateDiagnostics { it.copy(overlaysDrawn = it.overlaysDrawn + 1L) }
+                }
+            }
+        }
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -696,7 +863,10 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
@@ -705,16 +875,48 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
             wm.addView(view, params)
             overlayView = view
         }.onFailure { err ->
-            Log.e(TAG, "Failed to attach TYPE_ACCESSIBILITY_OVERLAY: ${err.message}")
+            val msg = "TYPE_ACCESSIBILITY_OVERLAY attach failed: ${err.message ?: err.javaClass.simpleName}"
+            Log.e(TAG, msg, err)
+            recordDiagnosticError(msg)
         }
     }
 
     private fun detachAccessibilityOverlay() {
         val view = overlayView ?: return
         overlayView = null
+        view.onMasksDrawnListener = null
         runCatching {
             windowManager?.removeViewImmediate(view)
         }
+    }
+
+    private fun recordDiagnosticError(message: String) {
+        updateDiagnostics {
+            it.copy(
+                lastErrorMessage = message,
+                lastErrorAtMillis = System.currentTimeMillis()
+            )
+        }
+        logDiagnosticError("Accessibility Shield", message)
+    }
+
+    private fun logDiagnosticError(source: String, message: String) {
+        logEventThrottled(
+            lastRef = lastErrorLogAtMs,
+            type = ActivityEventType.APP_GUARD,
+            target = "Vision Pipeline Diagnostics",
+            source = source,
+            details = message
+        )
+    }
+
+    private fun screenshotErrorCodeToString(errorCode: Int): String = when (errorCode) {
+        ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR -> "INTERNAL_ERROR"
+        ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "NO_ACCESSIBILITY_ACCESS"
+        ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "INTERVAL_TIME_SHORT"
+        ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY -> "INVALID_DISPLAY"
+        ERROR_TAKE_SCREENSHOT_INVALID_WINDOW -> "INVALID_WINDOW"
+        else -> "CODE_$errorCode"
     }
 
     private fun clearAllCoversAndScrollState() {
@@ -820,5 +1022,25 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
 
         private val _activePackageFlow = MutableStateFlow("")
         val activePackageFlow: StateFlow<String> = _activePackageFlow.asStateFlow()
+
+        private val diagnosticsLock = Any()
+        private val _diagnosticsFlow = MutableStateFlow(VisionPipelineDiagnostics())
+        val diagnosticsFlow: StateFlow<VisionPipelineDiagnostics> = _diagnosticsFlow.asStateFlow()
+
+        internal fun updateDiagnostics(transform: (VisionPipelineDiagnostics) -> VisionPipelineDiagnostics) {
+            synchronized(diagnosticsLock) {
+                _diagnosticsFlow.value = transform(_diagnosticsFlow.value)
+            }
+        }
+
+        fun resetDiagnostics() {
+            synchronized(diagnosticsLock) {
+                val cur = _diagnosticsFlow.value
+                _diagnosticsFlow.value = VisionPipelineDiagnostics(
+                    activePackage = cur.activePackage,
+                    mlModelsReady = cur.mlModelsReady
+                )
+            }
+        }
     }
 }

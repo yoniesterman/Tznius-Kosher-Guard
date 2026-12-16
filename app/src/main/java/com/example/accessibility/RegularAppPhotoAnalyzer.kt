@@ -26,7 +26,10 @@ import kotlin.math.min
 
 data class PhotoScanReport(
     val patches: List<OverlayMaskPatch>,
-    val cleanPhotoRects: List<Rect>
+    val cleanPhotoRects: List<Rect>,
+    val imagesEvaluated: Int = 0,
+    val poseOrSegmentationHits: Int = 0,
+    val lastError: String? = null
 )
 
 /**
@@ -41,13 +44,17 @@ data class PhotoScanReport(
  */
 class RegularAppPhotoAnalyzer {
 
+    private val initErrors = mutableListOf<String>()
+
     private val poseDetector: PoseDetector? = runCatching {
         val opts = PoseDetectorOptions.Builder()
             .setDetectorMode(PoseDetectorOptions.SINGLE_IMAGE_MODE)
             .build()
         PoseDetection.getClient(opts)
     }.onFailure { err ->
-        Log.w(TAG, "ML Kit PoseDetector unavailable: ${err.message}")
+        val msg = "ML Kit PoseDetector init failed: ${err.message ?: err.javaClass.simpleName}"
+        Log.e(TAG, msg, err)
+        initErrors.add(msg)
     }.getOrNull()
 
     private val selfieSegmenter: Segmenter? = runCatching {
@@ -56,7 +63,9 @@ class RegularAppPhotoAnalyzer {
             .build()
         Segmentation.getClient(opts)
     }.onFailure { err ->
-        Log.w(TAG, "ML Kit SelfieSegmenter unavailable: ${err.message}")
+        val msg = "ML Kit SelfieSegmenter init failed: ${err.message ?: err.javaClass.simpleName}"
+        Log.e(TAG, msg, err)
+        initErrors.add(msg)
     }.getOrNull()
 
     private val faceDetector: FaceDetector? = runCatching {
@@ -66,76 +75,154 @@ class RegularAppPhotoAnalyzer {
             .build()
         FaceDetection.getClient(opts)
     }.onFailure { err ->
-        Log.w(TAG, "ML Kit FaceDetector unavailable: ${err.message}")
+        val msg = "ML Kit FaceDetector init failed: ${err.message ?: err.javaClass.simpleName}"
+        Log.e(TAG, msg, err)
+        initErrors.add(msg)
     }.getOrNull()
+
+    val mlInitError: String?
+        get() = initErrors.firstOrNull()
+
+    val areAllModelsReady: Boolean
+        get() = poseDetector != null && selfieSegmenter != null && faceDetector != null
+
+    private data class RegionInspectionOutcome(
+        val patch: OverlayMaskPatch? = null,
+        val evaluated: Boolean = false,
+        val hadPoseOrSegHit: Boolean = false,
+        val error: String? = null
+    )
 
     fun analyzeScreenshot(
         screenshot: Bitmap,
         treeResult: TreePolicyResult,
         filterMode: VisualFilterMode,
         strictness: VisionStrictness,
-        patchStyle: PatchStyle
+        patchStyle: PatchStyle,
+        displayWidth: Int = screenshot.width,
+        displayHeight: Int = screenshot.height
     ): PhotoScanReport {
-        val patches = mutableListOf<OverlayMaskPatch>()
-        val cleanRects = mutableListOf<Rect>()
         val scrW = screenshot.width
         val scrH = screenshot.height
-        if (scrW < 64 || scrH < 64) return PhotoScanReport(emptyList(), emptyList())
-
-        // 1. Inspect every explicit native ImageView & Chrome HTML <img> container individually
-        for (nodeRect in treeResult.candidatePhotoBounds) {
-            val clipped = clipToBitmap(nodeRect, scrW, scrH) ?: continue
-            if (filterMode == VisualFilterMode.BLOCK_ALL_PHOTOS) {
-                patches.add(
-                    OverlayMaskPatch(
-                        screenRect = clipped,
-                        fillColor = defaultSolidFill(patchStyle),
-                        isFullPhotoRemoval = true,
-                        label = "Photo Hidden"
-                    )
-                )
-                continue
-            }
-
-            val patch = inspectRegionWithMlKit(
-                screenshot = screenshot,
-                regionOnScreen = clipped,
-                isExactPhotoContainer = true,
-                filterMode = filterMode,
-                strictness = strictness,
-                patchStyle = patchStyle
-            )
-            if (patch != null) {
-                patches.add(patch)
-            } else {
-                cleanRects.add(clipped)
-            }
+        if (scrW < 64 || scrH < 64) {
+            return PhotoScanReport(emptyList(), emptyList(), lastError = "Screenshot too small (${scrW}x${scrH})")
         }
 
-        // 2. Browser / WebView fallback for CSS background-image / canvas / unexposed images:
-        //    Scan overlapping upper & lower viewport bands so multi-photo webpages never miss a 2nd/3rd person!
-        val webRect = treeResult.webViewContentBounds
-        if (treeResult.hasWebViewOrBrowserCanvas && webRect != null) {
-            val clippedWeb = clipToBitmap(webRect, scrW, scrH)
-            if (clippedWeb != null) {
-                val bands = buildViewportScanBands(clippedWeb)
-                for (band in bands) {
-                    val patch = inspectRegionWithMlKit(
-                        screenshot = screenshot,
-                        regionOnScreen = band,
-                        isExactPhotoContainer = false,
-                        filterMode = filterMode,
-                        strictness = strictness,
-                        patchStyle = patchStyle
+        // Defensively guarantee software ARGB_8888 bitmap before any getPixels() or ML Kit InputImage call
+        var ownedSoftwareCopy: Bitmap? = null
+        val readableScreenshot = if (screenshot.config == Bitmap.Config.HARDWARE || screenshot.config != Bitmap.Config.ARGB_8888) {
+            val copied = runCatching { screenshot.copy(Bitmap.Config.ARGB_8888, false) }
+                .onFailure { err -> Log.e(TAG, "Software ARGB_8888 bitmap copy failed: ${err.message}", err) }
+                .getOrNull()
+                ?: return PhotoScanReport(
+                    patches = emptyList(),
+                    cleanPhotoRects = emptyList(),
+                    lastError = "Hardware-to-software ARGB_8888 copy failed"
+                )
+            ownedSoftwareCopy = copied
+            copied
+        } else {
+            screenshot
+        }
+
+        val patches = mutableListOf<OverlayMaskPatch>()
+        val cleanRects = mutableListOf<Rect>()
+        var imagesEvaluated = 0
+        var poseOrSegHits = 0
+        var lastError: String? = mlInitError
+
+        val safeDisplayW = displayWidth.coerceAtLeast(1)
+        val safeDisplayH = displayHeight.coerceAtLeast(1)
+        val toBitmapX = scrW.toFloat() / safeDisplayW.toFloat()
+        val toBitmapY = scrH.toFloat() / safeDisplayH.toFloat()
+
+        try {
+            // 1. Inspect every explicit native ImageView, Chrome HTML <img>, and media container individually
+            for (nodeRect in treeResult.candidatePhotoBounds) {
+                val bmpRect = scaleRectToBitmap(nodeRect, toBitmapX, toBitmapY, scrW, scrH) ?: continue
+                val screenRect = clipToBounds(nodeRect, safeDisplayW, safeDisplayH) ?: continue
+                if (filterMode == VisualFilterMode.BLOCK_ALL_PHOTOS) {
+                    imagesEvaluated++
+                    patches.add(
+                        OverlayMaskPatch(
+                            screenRect = screenRect,
+                            fillColor = defaultSolidFill(patchStyle),
+                            isFullPhotoRemoval = true,
+                            label = "Photo Hidden"
+                        )
                     )
-                    if (patch != null && patches.none { existing -> rectOverlapRatio(existing.screenRect, patch.screenRect) > 0.65f }) {
-                        patches.add(patch)
+                    continue
+                }
+
+                val outcome = inspectRegionWithMlKit(
+                    screenshot = readableScreenshot,
+                    cropInBitmap = bmpRect,
+                    regionOnScreen = screenRect,
+                    isExactPhotoContainer = true,
+                    filterMode = filterMode,
+                    strictness = strictness,
+                    patchStyle = patchStyle
+                )
+                if (outcome.evaluated) imagesEvaluated++
+                if (outcome.hadPoseOrSegHit) poseOrSegHits++
+                if (outcome.error != null) lastError = outcome.error
+
+                if (outcome.patch != null) {
+                    patches.add(outcome.patch)
+                } else {
+                    cleanRects.add(screenRect)
+                }
+            }
+
+            // 2. Browser / WebView OR third-party Compose/Litho/Flutter fallback viewport scan:
+            //    Scan overlapping upper & lower viewport bands so multi-photo feeds & opaque view trees
+            //    never miss a person!
+            val viewportRect = when {
+                treeResult.hasWebViewOrBrowserCanvas && treeResult.webViewContentBounds != null ->
+                    treeResult.webViewContentBounds
+                treeResult.fallbackScanViewport != null ->
+                    treeResult.fallbackScanViewport
+                else -> null
+            }
+
+            if (viewportRect != null) {
+                val clippedViewport = clipToBounds(viewportRect, safeDisplayW, safeDisplayH)
+                if (clippedViewport != null) {
+                    val bands = buildViewportScanBands(clippedViewport)
+                    for (bandScreenRect in bands) {
+                        val bandBmpRect = scaleRectToBitmap(bandScreenRect, toBitmapX, toBitmapY, scrW, scrH)
+                            ?: continue
+                        val outcome = inspectRegionWithMlKit(
+                            screenshot = readableScreenshot,
+                            cropInBitmap = bandBmpRect,
+                            regionOnScreen = bandScreenRect,
+                            isExactPhotoContainer = false,
+                            filterMode = filterMode,
+                            strictness = strictness,
+                            patchStyle = patchStyle
+                        )
+                        if (outcome.evaluated) imagesEvaluated++
+                        if (outcome.hadPoseOrSegHit) poseOrSegHits++
+                        if (outcome.error != null) lastError = outcome.error
+
+                        val patch = outcome.patch
+                        if (patch != null && patches.none { existing -> rectOverlapRatio(existing.screenRect, patch.screenRect) > 0.65f }) {
+                            patches.add(patch)
+                        }
                     }
                 }
             }
+        } finally {
+            ownedSoftwareCopy?.recycle()
         }
 
-        return PhotoScanReport(patches = patches, cleanPhotoRects = cleanRects)
+        return PhotoScanReport(
+            patches = patches,
+            cleanPhotoRects = cleanRects,
+            imagesEvaluated = imagesEvaluated,
+            poseOrSegmentationHits = poseOrSegHits,
+            lastError = lastError
+        )
     }
 
     private fun buildViewportScanBands(viewport: Rect): List<Rect> {
@@ -151,19 +238,22 @@ class RegularAppPhotoAnalyzer {
 
     private fun inspectRegionWithMlKit(
         screenshot: Bitmap,
+        cropInBitmap: Rect,
         regionOnScreen: Rect,
         isExactPhotoContainer: Boolean,
         filterMode: VisualFilterMode,
         strictness: VisionStrictness,
         patchStyle: PatchStyle
-    ): OverlayMaskPatch? {
-        val regW = regionOnScreen.width()
-        val regH = regionOnScreen.height()
-        if (regW < 48 || regH < 48) return null
+    ): RegionInspectionOutcome {
+        val regW = cropInBitmap.width()
+        val regH = cropInBitmap.height()
+        if (regW < 48 || regH < 48) return RegionInspectionOutcome()
 
         val crop = runCatching {
-            Bitmap.createBitmap(screenshot, regionOnScreen.left, regionOnScreen.top, regW, regH)
-        }.getOrNull() ?: return null
+            Bitmap.createBitmap(screenshot, cropInBitmap.left, cropInBitmap.top, regW, regH)
+        }.onFailure { err ->
+            Log.w(TAG, "Bitmap crop failed: ${err.message}")
+        }.getOrNull() ?: return RegionInspectionOutcome(error = "Bitmap crop failed (${regW}x${regH})")
 
         val maxDim = if (isExactPhotoContainer) 288 else 384
         val scale = min(1f, maxDim.toFloat() / max(regW, regH).toFloat())
@@ -175,14 +265,19 @@ class RegularAppPhotoAnalyzer {
             crop
         }
 
+        var regionError: String? = null
         try {
             val inputImage = InputImage.fromBitmap(working, 0)
 
             // 1. Run bundled ML Kit Pose Detection (33 anatomical landmarks)
             val poseSnapshot = poseDetector?.let { detector ->
                 runCatching {
-                    val pose = Tasks.await(detector.process(inputImage), 1600, TimeUnit.MILLISECONDS)
+                    val pose = Tasks.await(detector.process(inputImage), POSE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                     PoseSnapshot.fromMlKitPose(pose)
+                }.onFailure { err ->
+                    val msg = "Pose ML failed: ${err.cause?.message ?: err.message ?: err.javaClass.simpleName}"
+                    Log.w(TAG, msg)
+                    regionError = msg
                 }.getOrNull()
             }
 
@@ -190,9 +285,14 @@ class RegularAppPhotoAnalyzer {
             var personMask: FloatArray? = null
             var maskW = 0
             var maskH = 0
+            var segHasPerson = false
             selfieSegmenter?.let { seg ->
                 val segMask = runCatching {
-                    Tasks.await(seg.process(inputImage), 1600, TimeUnit.MILLISECONDS)
+                    Tasks.await(seg.process(inputImage), SEGMENTATION_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                }.onFailure { err ->
+                    val msg = "SelfieSeg ML failed: ${err.cause?.message ?: err.message ?: err.javaClass.simpleName}"
+                    Log.w(TAG, msg)
+                    regionError = msg
                 }.getOrNull()
                 if (segMask != null) {
                     maskW = segMask.width
@@ -200,10 +300,16 @@ class RegularAppPhotoAnalyzer {
                     val buf = segMask.buffer
                     buf.rewind()
                     val arr = FloatArray(maskW * maskH)
+                    var personPx = 0
                     for (i in arr.indices) {
-                        arr[i] = buf.float
+                        val v = buf.float
+                        arr[i] = v
+                        if (v >= TzniusAnatomyAnalyzer.PURE_SILHOUETTE_CONFIDENCE_THRESHOLD) {
+                            personPx++
+                        }
                     }
                     personMask = arr
+                    segHasPerson = arr.isNotEmpty() && (personPx.toFloat() / arr.size.toFloat()) >= 0.035f
                 }
             }
 
@@ -211,7 +317,11 @@ class RegularAppPhotoAnalyzer {
             val faceRects = mutableListOf<Rect>()
             faceDetector?.let { detector ->
                 val faces = runCatching {
-                    Tasks.await(detector.process(inputImage), 1200, TimeUnit.MILLISECONDS)
+                    Tasks.await(detector.process(inputImage), FACE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                }.onFailure { err ->
+                    val msg = "Face ML failed: ${err.cause?.message ?: err.message ?: err.javaClass.simpleName}"
+                    Log.w(TAG, msg)
+                    regionError = msg
                 }.getOrNull().orEmpty()
                 for (face in faces) {
                     val b = face.boundingBox
@@ -226,15 +336,22 @@ class RegularAppPhotoAnalyzer {
                 }
             }
 
+            val hadHit = poseSnapshot != null || segHasPerson || faceRects.isNotEmpty()
+
             // Fast exit if none of the ML models found a person or face at all
             if (poseSnapshot == null && faceRects.isEmpty() && personMask == null) {
-                return null
+                return RegionInspectionOutcome(
+                    patch = null,
+                    evaluated = true,
+                    hadPoseOrSegHit = false,
+                    error = regionError
+                )
             }
 
             val pixels = IntArray(scaledW * scaledH)
             working.getPixels(pixels, 0, scaledW, 0, 0, scaledW, scaledH)
 
-            return analyzePersonMaskForPatches(
+            val patch = analyzePersonMaskForPatches(
                 pixels = pixels,
                 w = scaledW,
                 h = scaledH,
@@ -249,6 +366,16 @@ class RegularAppPhotoAnalyzer {
                 strictness = strictness,
                 patchStyle = patchStyle
             )
+            return RegionInspectionOutcome(
+                patch = patch,
+                evaluated = true,
+                hadPoseOrSegHit = hadHit,
+                error = regionError
+            )
+        } catch (e: Exception) {
+            val msg = "Vision analysis exception: ${e.message ?: e.javaClass.simpleName}"
+            Log.e(TAG, msg, e)
+            return RegionInspectionOutcome(evaluated = true, error = msg)
         } finally {
             working.recycle()
         }
@@ -451,11 +578,19 @@ class RegularAppPhotoAnalyzer {
         PatchStyle.FROSTED_BLUR -> Color.rgb(22, 28, 40)
     }
 
-    private fun clipToBitmap(rect: Rect, bmpW: Int, bmpH: Int): Rect? {
-        val l = rect.left.coerceIn(0, bmpW)
-        val t = rect.top.coerceIn(0, bmpH)
-        val r = rect.right.coerceIn(0, bmpW)
-        val b = rect.bottom.coerceIn(0, bmpH)
+    private fun clipToBounds(rect: Rect, maxW: Int, maxH: Int): Rect? {
+        val l = rect.left.coerceIn(0, maxW)
+        val t = rect.top.coerceIn(0, maxH)
+        val r = rect.right.coerceIn(0, maxW)
+        val b = rect.bottom.coerceIn(0, maxH)
+        return if (r - l >= 48 && b - t >= 48) Rect(l, t, r, b) else null
+    }
+
+    private fun scaleRectToBitmap(rect: Rect, scaleX: Float, scaleY: Float, bmpW: Int, bmpH: Int): Rect? {
+        val l = (rect.left * scaleX).toInt().coerceIn(0, bmpW)
+        val t = (rect.top * scaleY).toInt().coerceIn(0, bmpH)
+        val r = (rect.right * scaleX).toInt().coerceIn(0, bmpW)
+        val b = (rect.bottom * scaleY).toInt().coerceIn(0, bmpH)
         return if (r - l >= 48 && b - t >= 48) Rect(l, t, r, b) else null
     }
 
@@ -478,5 +613,8 @@ class RegularAppPhotoAnalyzer {
 
     companion object {
         private const val TAG = "RegularAppPhotoAnalyzer"
+        private const val POSE_TIMEOUT_MS = 3500L
+        private const val SEGMENTATION_TIMEOUT_MS = 3500L
+        private const val FACE_TIMEOUT_MS = 2500L
     }
 }

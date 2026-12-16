@@ -1,0 +1,6 @@
+Build 18 (v2.2.2):
+- Uncompressed bundled ML Kit .tflite weights for immediate sideloaded on-device Pose, Face & Selfie inference
+- Fixed third-party app scanning: software ARGB_8888 bitmap conversion, physical screen bounds, non-starving content scan timer, and fallback viewport scanning for Compose/Litho/media apps
+- Fixed multi-person modesty profile so a bearded man in a group photo never downgrades female Tznius rules
+- Lowered pure silhouette fallback thresholds for medium shots and feed cards (4.5% / 3.5% area, 0.48 confidence)
+- Added live Vision Pipeline Diagnostics counters and error reporting to the Status screen

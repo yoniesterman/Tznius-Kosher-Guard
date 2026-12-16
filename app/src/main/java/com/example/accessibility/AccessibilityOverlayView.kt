@@ -4,12 +4,11 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
 import android.view.View
 import com.example.data.model.PatchStyle
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 
 data class OverlayMaskPatch(
@@ -62,12 +61,19 @@ class AccessibilityOverlayView(context: Context) : View(context) {
     @Volatile
     private var patchStyle: PatchStyle = PatchStyle.COLOR_MATCHED_SOLID
 
+    @Volatile
+    var onMasksDrawnListener: ((Int) -> Unit)? = null
+
+    private val maskRevision = AtomicLong(0L)
+    private var lastDrawnRevision = 0L
+
     private val windowLocation = IntArray(2)
     private val tempRectF = RectF()
 
+    // Standard SRC_OVER with strictly opaque alpha=255 fill guarantees zero bleed-through
+    // while avoiding hardware-accelerated PorterDuff.SRC surface artifacts on OEM GPUs.
     private val solidPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
     }
 
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -91,17 +97,26 @@ class AccessibilityOverlayView(context: Context) : View(context) {
         photoMasks = masks
         pendingPhotoMasks = emptyList()
         patchStyle = style
+        if (masks.isNotEmpty()) {
+            maskRevision.incrementAndGet()
+        }
         postInvalidate()
     }
 
     fun updatePendingPhotoMasks(masks: List<OverlayMaskPatch>, style: PatchStyle) {
         pendingPhotoMasks = masks
         patchStyle = style
+        if (masks.isNotEmpty()) {
+            maskRevision.incrementAndGet()
+        }
         postInvalidate()
     }
 
     fun updateUiMasks(masks: List<OverlayMaskPatch>) {
         uiMasks = masks
+        if (masks.isNotEmpty()) {
+            maskRevision.incrementAndGet()
+        }
         postInvalidate()
     }
 
@@ -185,6 +200,15 @@ class AccessibilityOverlayView(context: Context) : View(context) {
         }
         for (patch in currentUi) {
             drawPatch(canvas, patch, offX, offY)
+        }
+
+        val currentRev = maskRevision.get()
+        if (currentRev != lastDrawnRevision) {
+            lastDrawnRevision = currentRev
+            val count = currentPending.size + currentPhotos.size + currentUi.size
+            if (count > 0) {
+                onMasksDrawnListener?.invoke(count)
+            }
         }
     }
 

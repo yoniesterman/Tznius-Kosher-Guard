@@ -42,10 +42,14 @@ data class TreePolicyResult(
     val candidatePhotoBounds: List<Rect> = emptyList(),
     val hasWebViewOrBrowserCanvas: Boolean = false,
     val webViewContentBounds: Rect? = null,
+    val fallbackScanViewport: Rect? = null,
     val nonJewishTextMatchCount: Int = 0,
     val customWordMatchCount: Int = 0,
     val museUiMaskCount: Int = 0
-)
+) {
+    val hasInspectableMediaOrViewport: Boolean
+        get() = candidatePhotoBounds.isNotEmpty() || hasWebViewOrBrowserCanvas || fallbackScanViewport != null
+}
 
 /**
  * Pure, deterministic UI-tree policy engine (runs in ~2ms with ZERO screenshots and ZERO OCR):
@@ -100,7 +104,7 @@ object AccessibilityTreePolicyEngine {
 
     fun extractSnapshots(
         root: AccessibilityNodeInfo?,
-        maxNodes: Int = 420
+        maxNodes: Int = 650
     ): List<AccessibilityNodeSnapshot> {
         if (root == null) return emptyList()
         val result = ArrayList<AccessibilityNodeSnapshot>(128)
@@ -232,25 +236,63 @@ object AccessibilityTreePolicyEngine {
                 }
             }
 
-            // 5. Collect explicit native ImageView + Chrome/WebView HTML <img> (android.widget.Image) bounds
-            val isImageClass = node.className.endsWith("ImageView") ||
+            // 5. Collect explicit native ImageView, Chrome HTML <img>, and modern third-party media cards
+            val lowerClass = node.className.lowercase()
+            val lowerId = node.viewIdResourceName.lowercase()
+            val lowerDesc = node.contentDescription.lowercase()
+            val isExplicitImageWidget = node.className.endsWith("ImageView") ||
                 node.className.endsWith(".Image") ||
                 node.className == "android.widget.Image" ||
-                node.className.contains("DraweeView", ignoreCase = true) ||
-                node.className.contains("PhotoView", ignoreCase = true) ||
-                node.className.contains("VideoView", ignoreCase = true) ||
-                node.viewIdResourceName.contains("photo", ignoreCase = true) ||
-                node.viewIdResourceName.contains("image", ignoreCase = true) ||
-                node.viewIdResourceName.contains("media_container", ignoreCase = true) ||
-                node.viewIdResourceName.contains("thumbnail", ignoreCase = true)
+                lowerClass.contains("draweeview") ||
+                lowerClass.contains("photoview") ||
+                lowerClass.contains("videoview") ||
+                lowerClass.contains("textureview") ||
+                lowerClass.contains("surfaceview") ||
+                lowerClass.contains("playerview") ||
+                lowerClass.contains("mediaview") ||
+                lowerClass.contains("pictureview")
+
+            val isMediaCardById = lowerId.contains("photo") ||
+                lowerId.contains("image") ||
+                lowerId.contains("_img") ||
+                lowerId.contains("media_container") ||
+                lowerId.contains("media_view") ||
+                lowerId.contains("thumbnail") ||
+                lowerId.contains("thumb") ||
+                lowerId.contains("picture") ||
+                lowerId.contains("story_") ||
+                lowerId.contains("reel_")
+
+            val isNonTextMediaDesc = node.text.isBlank() &&
+                !lowerClass.contains("textview") &&
+                !lowerClass.contains("edittext") &&
+                !lowerClass.contains("button") &&
+                (lowerDesc.contains("photo") ||
+                    lowerDesc.contains("image") ||
+                    lowerDesc.contains("picture") ||
+                    lowerDesc.contains("video") ||
+                    lowerDesc.contains("gif"))
+
+            val isImageClass = isExplicitImageWidget || isMediaCardById || isNonTextMediaDesc
 
             if (isImageClass) {
                 val w = r.width()
                 val h = r.height()
                 val aspect = max(w, h).toFloat() / min(w, h).coerceAtLeast(1).toFloat()
-                val isFullScreenBackdrop = w >= screenWidth * 0.94f && h >= screenHeight * 0.88f
+                val isBackdropResource = lowerId.contains("background") ||
+                    lowerId.contains("wallpaper") ||
+                    lowerId.contains("scrim") ||
+                    lowerId.contains("decor")
+                val isFullScreenGenericBackdrop = !isExplicitImageWidget &&
+                    w >= screenWidth * 0.94f && h >= screenHeight * 0.88f
                 val isSmallToolbarIcon = r.top < (screenHeight * 0.11f) && h < (72f * density)
-                if (w >= minPhotoPx && h >= minPhotoPx && aspect <= 4.5f && !isFullScreenBackdrop && !isSmallToolbarIcon) {
+                if (w >= minPhotoPx &&
+                    h >= minPhotoPx &&
+                    aspect <= 4.5f &&
+                    !isBackdropResource &&
+                    !isFullScreenGenericBackdrop &&
+                    !isSmallToolbarIcon
+                ) {
                     val clamped = Rect(
                         r.left.coerceAtLeast(0),
                         r.top.coerceAtLeast(0),
@@ -274,6 +316,30 @@ object AccessibilityTreePolicyEngine {
             )
         }
 
+        // Fallback content viewport for modern Compose / Flutter / Litho / Meta / Canvas apps
+        // that render photos without exposing explicit android.widget.ImageView accessibility nodes
+        val isSystemOrLauncher = packageName in SETTINGS_PACKAGES ||
+            packageName == "com.android.systemui" ||
+            packageName.contains("launcher", ignoreCase = true) ||
+            packageName.contains("trebuchet", ignoreCase = true) ||
+            packageName.contains("nexuslauncher", ignoreCase = true)
+
+        val needsFallbackViewport = !isSystemOrLauncher &&
+            webViewBounds == null &&
+            (photoBounds.isEmpty() || (packageName in SOCIAL_AND_MEDIA_PACKAGES && photoBounds.size < 2))
+
+        val fallbackScanViewport = if (needsFallbackViewport) {
+            val top = max(topStatusExcludePx, (screenHeight * 0.08f).toInt())
+            val bottom = min(bottomNavExcludePx, (screenHeight * 0.94f).toInt())
+            if (bottom - top >= 120 && screenWidth >= 120) {
+                Rect(0, top, screenWidth, bottom)
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+
         return TreePolicyResult(
             shouldBlockSettingsTamper = false,
             whatsAppAction = whatsAppAction,
@@ -282,6 +348,7 @@ object AccessibilityTreePolicyEngine {
             candidatePhotoBounds = photoBounds.take(18),
             hasWebViewOrBrowserCanvas = isBrowser || webViewBounds != null,
             webViewContentBounds = webViewBounds,
+            fallbackScanViewport = fallbackScanViewport,
             nonJewishTextMatchCount = nonJewishMatches,
             customWordMatchCount = customWordMatches,
             museUiMaskCount = museMasks

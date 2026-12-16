@@ -19,12 +19,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AdminPanelSettings
+import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Visibility
@@ -40,6 +42,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -72,7 +75,8 @@ fun StatusScreen(
     onRequestUnlockDialog: () -> Unit,
     onRelockNow: () -> Unit,
     onChromeDnsAckChange: (Boolean) -> Unit,
-    onNavigateToActivity: () -> Unit
+    onNavigateToActivity: () -> Unit,
+    onResetVisionDiagnostics: () -> Unit = {}
 ) {
     val todayCutoff = remember { System.currentTimeMillis() - 24L * 60L * 60L * 1000L }
     val todayLogs = remember(uiState.activityLogs) {
@@ -359,6 +363,181 @@ fun StatusScreen(
             }
         }
 
+        // 3b. Live On-Screen Capture & Vision Pipeline Diagnostics
+        item {
+            val diag = uiState.visionDiagnostics
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("vision_diagnostics_card"),
+                shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Analytics,
+                                contentDescription = "Vision Pipeline Diagnostics",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column {
+                                Text(
+                                    text = "Vision Pipeline Diagnostics",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text(
+                                    text = when {
+                                        !uiState.isAccessibilityShieldActive ->
+                                            "Accessibility Shield inactive — enable below to inspect apps"
+                                        diag.mlModelsReady ->
+                                            "Bundled ML Kit Ready (Pose + Face + Selfie)"
+                                        else ->
+                                            "Bundled ML Kit initializing..."
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (diag.mlModelsReady && uiState.isAccessibilityShieldActive) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
+                        }
+
+                        TextButton(
+                            onClick = onResetVisionDiagnostics,
+                            modifier = Modifier.testTag("reset_vision_diagnostics_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Refresh,
+                                contentDescription = "Reset Diagnostics",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Reset")
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        DiagnosticCounterTile(
+                            label = "Screenshots Captured",
+                            value = diag.screenshotsCaptured.toString(),
+                            accent = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("diag_screenshots_captured")
+                        )
+                        DiagnosticCounterTile(
+                            label = "Images Evaluated",
+                            value = diag.imagesEvaluated.toString(),
+                            accent = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("diag_images_evaluated")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        DiagnosticCounterTile(
+                            label = "Pose / Seg Hits",
+                            value = diag.poseOrSegmentationHits.toString(),
+                            accent = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("diag_pose_seg_hits")
+                        )
+                        DiagnosticCounterTile(
+                            label = "Overlays Drawn",
+                            value = diag.overlaysDrawn.toString(),
+                            accent = AmberWarning,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("diag_overlays_drawn")
+                        )
+                    }
+
+                    if (diag.activePackage.isNotBlank()) {
+                        Text(
+                            text = "Last inspected app: ${diag.activePackage}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    val lastErr = diag.lastErrorMessage
+                    if (!lastErr.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("diag_last_error_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Warning,
+                                    contentDescription = "Capture or ML Kit Error",
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Last Error: $lastErr",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                        }
+                    } else {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.CheckCircle,
+                                    contentDescription = "No Errors",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "No capture or ML Kit errors recorded",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 4. Core Protection Engines Controls
         item {
             Text(
@@ -572,6 +751,37 @@ private fun TelemetryStatPill(
                 fontWeight = FontWeight.Bold
             )
             Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticCounterTile(
+    label: String,
+    value: String,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+    ) {
+        Column(
+            modifier = Modifier.padding(vertical = 10.dp, horizontal = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleLarge.copy(fontFamily = JetBrainsMonoFontFamily),
+                color = accent,
+                fontWeight = FontWeight.Bold
+            )
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,

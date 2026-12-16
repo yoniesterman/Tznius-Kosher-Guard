@@ -125,6 +125,7 @@ data class AnatomyEvaluationResult(
 object TzniusAnatomyAnalyzer {
 
     const val PERSON_CONFIDENCE_THRESHOLD = 0.50f
+    const val PURE_SILHOUETTE_CONFIDENCE_THRESHOLD = 0.48f
     private const val STRONG_LANDMARK_CONF = 0.55f
 
     fun evaluateAnatomy(
@@ -225,14 +226,19 @@ object TzniusAnatomyAnalyzer {
 
         // Compute personMask bounds and count
         var totalPersonMaskPx = 0
+        var totalSilhouetteFallbackPx = 0
         if (personMask != null && maskW > 0 && maskH > 0) {
             for (y in 0 until h) {
                 val my = (y * maskH) / h
                 val mRow = my * maskW
                 for (x in 0 until w) {
                     val mx = (x * maskW) / w
-                    if (personMask[mRow + mx] >= PERSON_CONFIDENCE_THRESHOLD) {
-                        totalPersonMaskPx++
+                    val conf = personMask[mRow + mx]
+                    if (conf >= PURE_SILHOUETTE_CONFIDENCE_THRESHOLD) {
+                        totalSilhouetteFallbackPx++
+                        if (conf >= PERSON_CONFIDENCE_THRESHOLD) {
+                            totalPersonMaskPx++
+                        }
                         if (!usedPoseGeometry) {
                             if (x < bodyMinX) bodyMinX = x
                             if (x > bodyMaxX) bodyMaxX = x
@@ -246,12 +252,18 @@ object TzniusAnatomyAnalyzer {
 
         val imagePx = (w * h).coerceAtLeast(1)
         val personFrac = totalPersonMaskPx.toFloat() / imagePx
+        val silhouetteFallbackFrac = totalSilhouetteFallbackPx.toFloat() / imagePx
 
-        // If neither Pose nor Face fired, fall back ONLY on strong SelfieSegmenter human body silhouette
+        // If neither Pose nor Face fired, fall back on SelfieSegmenter human body silhouette.
+        // Medium shots and multi-image feed cards often have a person occupying 4%-12% of the image area.
         val usedPureSilhouetteFallback = !usedPoseGeometry && !usedFaceFallback
         if (usedPureSilhouetteFallback) {
-            val minBodyFrac = if (isExactPhotoContainer) max(0.16f, strictness.minBoxFraction * 2.5f) else 0.12f
-            if (personMask == null || personFrac < minBodyFrac) {
+            val minBodyFrac = if (isExactPhotoContainer) {
+                max(0.045f, strictness.minBoxFraction)
+            } else {
+                0.035f
+            }
+            if (personMask == null || silhouetteFallbackFrac < minBodyFrac) {
                 return cleanResult(emptyMask, profile, "No person detected (logo/whiteboard/object)")
             }
             for (y in 0 until h) {
@@ -260,7 +272,7 @@ object TzniusAnatomyAnalyzer {
                 val rowOff = y * w
                 for (x in 0 until w) {
                     val mx = (x * maskW) / w
-                    if (personMask[mRow + mx] >= 0.62f) {
+                    if (personMask[mRow + mx] >= PURE_SILHOUETTE_CONFIDENCE_THRESHOLD) {
                         forbiddenMask[rowOff + x] = true
                     }
                 }
@@ -351,7 +363,7 @@ object TzniusAnatomyAnalyzer {
             usedPoseGeometry && profile == SubjectModestyProfile.CLEARLY_MALE -> 0.003f
             usedPoseGeometry -> if (isExactPhotoContainer) 0.004f else 0.002f
             usedFaceFallback -> 0.006f
-            else -> 0.022f
+            else -> if (isExactPhotoContainer) 0.006f else 0.004f
         }
 
         val isQuestionable = skinRatioOfForbidden >= minForbiddenSkinRatio &&
@@ -622,9 +634,13 @@ object TzniusAnatomyAnalyzer {
 
     /**
      * Conservative on-device subject modesty profile estimator.
-     * Defaults to FEMALE_OR_UNKNOWN unless strong unambiguous male evidence is present:
-     * 1. Visible beard / dark facial hair on lower jaw/chin inside a detected face box, OR
-     * 2. High-confidence broad male shoulder-to-hip ratio (>= 1.28) combined with short-hair profile.
+     * Defaults to FEMALE_OR_UNKNOWN unless strong unambiguous male evidence is present for
+     * ALL visible people in the frame:
+     * - Multi-person frames (`faceRects.size > 1`): ONLY returns CLEARLY_MALE when EVERY
+     *   detected face is confirmed male (facial hair cue). A man standing next to a woman
+     *   or an unverified person NEVER downgrades Tznius rules for the frame.
+     * - Single-person frames (`faceRects.size == 1`): confirmed by visible beard / dark facial hair
+     *   OR broad male shoulder-to-hip ratio (>= 1.28) combined with short-hair neck profile.
      */
     internal fun estimateSubjectProfile(
         pixels: IntArray,
@@ -636,14 +652,34 @@ object TzniusAnatomyAnalyzer {
         faceRects: List<Rect>,
         pose: PoseSnapshot?
     ): SubjectModestyProfile {
-        // Cue 1: Beard / facial hair check on detected face box
-        for (face in faceRects) {
-            if (face.width() >= 22 && face.height() >= 22 && hasFacialHairBeardCue(pixels, w, h, face)) {
-                return SubjectModestyProfile.CLEARLY_MALE
+        if (faceRects.isEmpty()) {
+            return SubjectModestyProfile.FEMALE_OR_UNKNOWN
+        }
+
+        // Multi-person fail-safe: EVERY detected face must independently confirm male!
+        if (faceRects.size > 1) {
+            val allFacesConfirmedMale = faceRects.all { face ->
+                face.width() >= 22 &&
+                    face.height() >= 22 &&
+                    hasFacialHairBeardCue(pixels, w, h, face)
+            }
+            return if (allFacesConfirmedMale) {
+                SubjectModestyProfile.CLEARLY_MALE
+            } else {
+                SubjectModestyProfile.FEMALE_OR_UNKNOWN
             }
         }
 
-        // Cue 2: Broad male shoulder-to-hip ratio + short hair (no long hair draping below chin/shoulders)
+        // Single detected face: Cue 1 (beard / facial hair check)
+        val primaryFace = faceRects.first()
+        if (primaryFace.width() >= 22 &&
+            primaryFace.height() >= 22 &&
+            hasFacialHairBeardCue(pixels, w, h, primaryFace)
+        ) {
+            return SubjectModestyProfile.CLEARLY_MALE
+        }
+
+        // Single detected face: Cue 2 (broad male shoulder-to-hip ratio + short hair)
         val ls = pose?.leftShoulder?.takeIf { it.isConfident(STRONG_LANDMARK_CONF) }
         val rs = pose?.rightShoulder?.takeIf { it.isConfident(STRONG_LANDMARK_CONF) }
         val lh = pose?.leftHip?.takeIf { it.isConfident(STRONG_LANDMARK_CONF) }
@@ -652,8 +688,7 @@ object TzniusAnatomyAnalyzer {
             val shoulderW = hypot(ls.x - rs.x, ls.y - rs.y)
             val hipW = hypot(lh.x - rh.x, lh.y - rh.y)
             if (hipW >= 10f && (shoulderW / hipW) >= 1.28f) {
-                val primaryFace = faceRects.firstOrNull()
-                if (primaryFace != null && personMask != null && maskW > 0 && maskH > 0) {
+                if (personMask != null && maskW > 0 && maskH > 0) {
                     if (hasShortHairNeckProfile(personMask, maskW, maskH, w, h, primaryFace, min(ls.y, rs.y).toInt())) {
                         return SubjectModestyProfile.CLEARLY_MALE
                     }
