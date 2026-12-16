@@ -1,0 +1,2 @@
+Build 14 (v2.1.2):
+- Fixed GitHub Actions workflow by using the runner's preinstalled Android SDK cmdline-tools directly instead of requesting the removed legacy 'tools' SDK package

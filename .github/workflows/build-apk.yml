@@ -30,11 +30,12 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Accept Android SDK licenses
-        run: (yes || true) | sdkmanager --licenses >/dev/null 2>&1 || true
+      - name: Accept Android SDK licenses (using preinstalled SDK cmdline-tools)
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          echo "Using preinstalled sdkmanager: $SDKMANAGER"
+          (yes || true) | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -49,10 +50,10 @@ jobs:
       - name: Extract app version metadata
         id: version
         run: |
-          VERSION_CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]//g')
-          VERSION_NAME=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
-          echo "code=${VERSION_CODE:-13}" >> "$GITHUB_OUTPUT"
-          echo "name=${VERSION_NAME:-2.1.1}" >> "$GITHUB_OUTPUT"
+          VERSION_CODE=$(grep -E '^[[:space:]]*versionCode[[:space:]]*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]//g')
+          VERSION_NAME=$(grep -E '^[[:space:]]*versionName[[:space:]]*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "code=${VERSION_CODE:-14}" >> "$GITHUB_OUTPUT"
+          echo "name=${VERSION_NAME:-2.1.2}" >> "$GITHUB_OUTPUT"
 
       - name: Run unit & Robolectric tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon
