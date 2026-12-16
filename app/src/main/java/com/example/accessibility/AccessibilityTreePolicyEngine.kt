@@ -104,7 +104,8 @@ object AccessibilityTreePolicyEngine {
 
     fun extractSnapshots(
         root: AccessibilityNodeInfo?,
-        maxNodes: Int = 650
+        maxNodes: Int = 650,
+        excludedPackages: Set<String> = emptySet()
     ): List<AccessibilityNodeSnapshot> {
         if (root == null) return emptyList()
         val result = ArrayList<AccessibilityNodeSnapshot>(128)
@@ -113,6 +114,9 @@ object AccessibilityTreePolicyEngine {
 
         while (queue.isNotEmpty() && result.size < maxNodes) {
             val node = queue.removeFirst()
+            val nodePkg = runCatching { node.packageName?.toString() }.getOrNull()
+            if (nodePkg != null && nodePkg in excludedPackages) continue
+
             val isVisible = runCatching { node.isVisibleToUser }.getOrDefault(true)
             if (!isVisible) continue
 
@@ -149,9 +153,15 @@ object AccessibilityTreePolicyEngine {
         screenHeight: Int,
         density: Float,
         settings: GuardSettingsSnapshot,
-        isAdminUnlocked: Boolean
+        isAdminUnlocked: Boolean,
+        launcherPackages: Set<String> = emptySet()
     ): TreePolicyResult {
         if (nodes.isEmpty() || screenWidth <= 0 || screenHeight <= 0) {
+            return TreePolicyResult()
+        }
+
+        // 0. Never overlay home screen launchers or widgets
+        if (isLauncherPackage(packageName, launcherPackages)) {
             return TreePolicyResult()
         }
 
@@ -183,7 +193,8 @@ object AccessibilityTreePolicyEngine {
             museMasks = waEval.museButtonMasks.size
         }
 
-        val minPhotoPx = (84f * density).toInt().coerceAtLeast(84)
+        // Ignore small icon-sized ImageViews (< 96.dp on either edge) so app icons & UI icons are never hidden
+        val minPhotoPx = (96f * density).toInt().coerceAtLeast(96)
         val topStatusExcludePx = (28f * density).toInt()
         val bottomNavExcludePx = screenHeight - (36f * density).toInt()
 
@@ -320,9 +331,7 @@ object AccessibilityTreePolicyEngine {
         // that render photos without exposing explicit android.widget.ImageView accessibility nodes
         val isSystemOrLauncher = packageName in SETTINGS_PACKAGES ||
             packageName == "com.android.systemui" ||
-            packageName.contains("launcher", ignoreCase = true) ||
-            packageName.contains("trebuchet", ignoreCase = true) ||
-            packageName.contains("nexuslauncher", ignoreCase = true)
+            isLauncherPackage(packageName, launcherPackages)
 
         val needsFallbackViewport = !isSystemOrLauncher &&
             webViewBounds == null &&
@@ -353,6 +362,18 @@ object AccessibilityTreePolicyEngine {
             customWordMatchCount = customWordMatches,
             museUiMaskCount = museMasks
         )
+    }
+
+    fun isLauncherPackage(packageName: String, resolvedLauncherPackages: Set<String> = emptySet()): Boolean {
+        if (packageName.isBlank()) return false
+        if (packageName in resolvedLauncherPackages) return true
+        val lower = packageName.lowercase()
+        return lower.contains("launcher") ||
+            lower.contains("trebuchet") ||
+            lower.contains("nexuslauncher") ||
+            lower == "com.sec.android.app.launcher" ||
+            lower == "com.miui.home" ||
+            lower == "com.huawei.android.launcher"
     }
 
     private fun isTzniusAccessibilitySettingsScreen(nodes: List<AccessibilityNodeSnapshot>): Boolean {

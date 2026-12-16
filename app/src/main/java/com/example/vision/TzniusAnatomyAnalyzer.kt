@@ -125,7 +125,8 @@ data class AnatomyEvaluationResult(
 object TzniusAnatomyAnalyzer {
 
     const val PERSON_CONFIDENCE_THRESHOLD = 0.50f
-    const val PURE_SILHOUETTE_CONFIDENCE_THRESHOLD = 0.48f
+    const val PURE_SILHOUETTE_CONFIDENCE_THRESHOLD = 0.38f
+    private const val HEADLESS_TORSO_CONTIGUOUS_SKIN_FRAC = 0.14f
     private const val STRONG_LANDMARK_CONF = 0.55f
 
     fun evaluateAnatomy(
@@ -227,6 +228,7 @@ object TzniusAnatomyAnalyzer {
         // Compute personMask bounds and count
         var totalPersonMaskPx = 0
         var totalSilhouetteFallbackPx = 0
+        var maxPersonConfidence = 0f
         if (personMask != null && maskW > 0 && maskH > 0) {
             for (y in 0 until h) {
                 val my = (y * maskH) / h
@@ -234,6 +236,7 @@ object TzniusAnatomyAnalyzer {
                 for (x in 0 until w) {
                     val mx = (x * maskW) / w
                     val conf = personMask[mRow + mx]
+                    if (conf > maxPersonConfidence) maxPersonConfidence = conf
                     if (conf >= PURE_SILHOUETTE_CONFIDENCE_THRESHOLD) {
                         totalSilhouetteFallbackPx++
                         if (conf >= PERSON_CONFIDENCE_THRESHOLD) {
@@ -255,15 +258,28 @@ object TzniusAnatomyAnalyzer {
         val silhouetteFallbackFrac = totalSilhouetteFallbackPx.toFloat() / imagePx
 
         // If neither Pose nor Face fired, fall back on SelfieSegmenter human body silhouette.
-        // Medium shots and multi-image feed cards often have a person occupying 4%-12% of the image area.
+        // Medium shots, crowd cards, and close-up headless torso/belly shots often score 0.38-0.58.
         val usedPureSilhouetteFallback = !usedPoseGeometry && !usedFaceFallback
         if (usedPureSilhouetteFallback) {
-            val minBodyFrac = if (isExactPhotoContainer) {
-                max(0.045f, strictness.minBoxFraction)
-            } else {
-                0.035f
-            }
+            val minBodyFrac = if (isExactPhotoContainer) 0.04f else 0.035f
             if (personMask == null || silhouetteFallbackFrac < minBodyFrac) {
+                // Headless close-up torso / pregnant belly fallback:
+                // SelfieSegmenter can miss cropped torsos when no head is visible in frame.
+                // Detect a large contiguous natural-shaded skin region (>= 14% of photo container)
+                // while rejecting flat solid-color logos and whiteboards.
+                if (isExactPhotoContainer && profile == SubjectModestyProfile.FEMALE_OR_UNKNOWN) {
+                    val headlessResult = evaluateHeadlessContiguousSkinFallback(
+                        pixels = pixels,
+                        w = w,
+                        h = h,
+                        allowedFaceBoxes = allowedFaceBoxes,
+                        maxPersonConfidence = maxPersonConfidence,
+                        profile = profile
+                    )
+                    if (headlessResult != null) {
+                        return headlessResult
+                    }
+                }
                 return cleanResult(emptyMask, profile, "No person detected (logo/whiteboard/object)")
             }
             for (y in 0 until h) {
@@ -332,14 +348,14 @@ object TzniusAnatomyAnalyzer {
             }
         }
 
-        if (forbiddenZonePx < 24 || violatingSkinPx < 16) {
+        if (forbiddenZonePx < 20 || violatingSkinPx < 12) {
             return cleanResult(emptyMask, profile, "Modest clothing verified")
         }
 
         val skinRatioOfForbidden = violatingSkinPx.toFloat() / forbiddenZonePx.toFloat()
         val skinRatioOfImage = violatingSkinPx.toFloat() / imagePx.toFloat()
 
-        // Anatomical thresholds tuned per detection mode
+        // Anatomical thresholds tuned per detection mode (sensitive enough for crowd & partially occluded women)
         val minForbiddenSkinRatio = when {
             profile == SubjectModestyProfile.CLEARLY_MALE -> when (strictness) {
                 VisionStrictness.STRICT -> 0.09f
@@ -347,23 +363,27 @@ object TzniusAnatomyAnalyzer {
                 VisionStrictness.MODERATE -> 0.22f
             }
             usedPoseGeometry -> when (strictness) {
-                VisionStrictness.STRICT -> 0.045f
-                VisionStrictness.STANDARD -> 0.075f
-                VisionStrictness.MODERATE -> 0.13f
+                VisionStrictness.STRICT -> 0.035f
+                VisionStrictness.STANDARD -> 0.055f
+                VisionStrictness.MODERATE -> 0.09f
             }
             usedFaceFallback -> when (strictness) {
-                VisionStrictness.STRICT -> 0.06f
-                VisionStrictness.STANDARD -> 0.10f
-                VisionStrictness.MODERATE -> 0.16f
+                VisionStrictness.STRICT -> 0.035f
+                VisionStrictness.STANDARD -> 0.055f
+                VisionStrictness.MODERATE -> 0.09f
             }
-            else -> strictness.skinThreshold * 1.45f
+            else -> when (strictness) {
+                VisionStrictness.STRICT -> 0.035f
+                VisionStrictness.STANDARD -> 0.055f
+                VisionStrictness.MODERATE -> 0.09f
+            }
         }
 
         val minImageSkinRatio = when {
             usedPoseGeometry && profile == SubjectModestyProfile.CLEARLY_MALE -> 0.003f
-            usedPoseGeometry -> if (isExactPhotoContainer) 0.004f else 0.002f
-            usedFaceFallback -> 0.006f
-            else -> if (isExactPhotoContainer) 0.006f else 0.004f
+            usedPoseGeometry -> if (isExactPhotoContainer) 0.002f else 0.0015f
+            usedFaceFallback -> 0.003f
+            else -> if (isExactPhotoContainer) 0.004f else 0.003f
         }
 
         val isQuestionable = skinRatioOfForbidden >= minForbiddenSkinRatio &&
@@ -395,6 +415,190 @@ object TzniusAnatomyAnalyzer {
             skinMaxX = skinMaxX,
             skinMaxY = skinMaxY,
             reason = reason
+        )
+    }
+
+    /**
+     * Headless close-up torso / pregnant belly fallback when Pose, Face, and SelfieSegmenter
+     * miss a cropped body shot with no head in frame.
+     *
+     * Finds the largest contiguous skin-tone region outside any face box. Requires >= 14% of the
+     * photo area AND natural photographic shading (or weak SelfieSegmenter person signal >= 0.18f)
+     * so flat single-color UI cards, logos, and whiteboards stay completely unaffected.
+     */
+    private fun evaluateHeadlessContiguousSkinFallback(
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        allowedFaceBoxes: List<Rect>,
+        maxPersonConfidence: Float,
+        profile: SubjectModestyProfile
+    ): AnatomyEvaluationResult? {
+        val totalPx = (w * h).coerceAtLeast(1)
+        val isSkin = BooleanArray(totalPx)
+        var totalSkinPx = 0
+
+        for (y in 0 until h) {
+            val rowOff = y * w
+            for (x in 0 until w) {
+                val idx = rowOff + x
+                if (!isSkinTonePixel(pixels[idx])) continue
+                var inFace = false
+                for (f in allowedFaceBoxes) {
+                    if (x in f.left..f.right && y in f.top..f.bottom) {
+                        inFace = true
+                        break
+                    }
+                }
+                if (!inFace) {
+                    isSkin[idx] = true
+                    totalSkinPx++
+                }
+            }
+        }
+
+        val minContiguousPx = (totalPx * HEADLESS_TORSO_CONTIGUOUS_SKIN_FRAC).toInt().coerceAtLeast(64)
+        if (totalSkinPx < minContiguousPx) return null
+
+        // BFS to locate the largest 4-connected contiguous skin region
+        val visited = BooleanArray(totalPx)
+        val queue = IntArray(totalPx)
+        var bestCount = 0
+        var bestSeed = -1
+        var bestMinLuma = 255
+        var bestMaxLuma = 0
+
+        for (start in 0 until totalPx) {
+            if (!isSkin[start] || visited[start]) continue
+            var head = 0
+            var tail = 0
+            queue[tail++] = start
+            visited[start] = true
+            var compCount = 0
+            var minLuma = 255
+            var maxLuma = 0
+
+            while (head < tail) {
+                val cur = queue[head++]
+                compCount++
+                val luma = pixelLuma(pixels[cur])
+                if (luma < minLuma) minLuma = luma
+                if (luma > maxLuma) maxLuma = luma
+
+                val cx = cur % w
+                val cy = cur / w
+                if (cx > 0) {
+                    val left = cur - 1
+                    if (isSkin[left] && !visited[left]) {
+                        visited[left] = true
+                        queue[tail++] = left
+                    }
+                }
+                if (cx + 1 < w) {
+                    val right = cur + 1
+                    if (isSkin[right] && !visited[right]) {
+                        visited[right] = true
+                        queue[tail++] = right
+                    }
+                }
+                if (cy > 0) {
+                    val up = cur - w
+                    if (isSkin[up] && !visited[up]) {
+                        visited[up] = true
+                        queue[tail++] = up
+                    }
+                }
+                if (cy + 1 < h) {
+                    val down = cur + w
+                    if (isSkin[down] && !visited[down]) {
+                        visited[down] = true
+                        queue[tail++] = down
+                    }
+                }
+            }
+
+            if (compCount > bestCount) {
+                bestCount = compCount
+                bestSeed = start
+                bestMinLuma = minLuma
+                bestMaxLuma = maxLuma
+            }
+        }
+
+        if (bestCount < minContiguousPx || bestSeed < 0) return null
+
+        // Reject flat uniform solid-color logos/whiteboards unless SelfieSegmenter saw a weak human signal
+        val hasPhotographicShading = (bestMaxLuma - bestMinLuma) >= 10
+        if (!hasPhotographicShading && maxPersonConfidence < 0.18f) {
+            return null
+        }
+
+        // Reconstruct exact mask & bounds for the largest contiguous skin component
+        val mask = BooleanArray(totalPx)
+        var head = 0
+        var tail = 0
+        queue[tail++] = bestSeed
+        mask[bestSeed] = true
+        var minX = w
+        var minY = h
+        var maxX = 0
+        var maxY = 0
+
+        while (head < tail) {
+            val cur = queue[head++]
+            val cx = cur % w
+            val cy = cur / w
+            if (cx < minX) minX = cx
+            if (cx > maxX) maxX = cx
+            if (cy < minY) minY = cy
+            if (cy > maxY) maxY = cy
+
+            if (cx > 0) {
+                val left = cur - 1
+                if (isSkin[left] && !mask[left]) {
+                    mask[left] = true
+                    queue[tail++] = left
+                }
+            }
+            if (cx + 1 < w) {
+                val right = cur + 1
+                if (isSkin[right] && !mask[right]) {
+                    mask[right] = true
+                    queue[tail++] = right
+                }
+            }
+            if (cy > 0) {
+                val up = cur - w
+                if (isSkin[up] && !mask[up]) {
+                    mask[up] = true
+                    queue[tail++] = up
+                }
+            }
+            if (cy + 1 < h) {
+                val down = cur + w
+                if (isSkin[down] && !mask[down]) {
+                    mask[down] = true
+                    queue[tail++] = down
+                }
+            }
+        }
+
+        val fracPct = ((bestCount.toFloat() / totalPx.toFloat()) * 100f).toInt()
+        return AnatomyEvaluationResult(
+            isQuestionable = true,
+            profile = profile,
+            violatingSkinMask = mask,
+            violatingSkinPixels = bestCount,
+            forbiddenZonePixels = totalPx,
+            personMinX = minX,
+            personMinY = minY,
+            personMaxX = maxX,
+            personMaxY = maxY,
+            skinMinX = minX,
+            skinMinY = minY,
+            skinMaxX = maxX,
+            skinMaxY = maxY,
+            reason = "Headless close-up torso skin detected ($fracPct% contiguous skin)"
         )
     }
 

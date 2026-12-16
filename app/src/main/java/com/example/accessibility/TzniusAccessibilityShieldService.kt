@@ -1,6 +1,8 @@
 package com.example.accessibility
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -37,9 +39,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.math.abs
-import kotlin.math.max
-import kotlin.math.min
 
 data class VisionPipelineDiagnostics(
     val screenshotsCaptured: Long = 0L,
@@ -82,20 +81,16 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
     private val latestSettings = AtomicReference(GuardSettingsSnapshot())
     private val isAdminUnlocked = AtomicBoolean(false)
     private val trustedPackages = AtomicReference<Set<String>>(emptySet())
+    private val defaultLauncherPackages = AtomicReference<Set<String>>(emptySet())
     private val latestTreeResult = AtomicReference(TreePolicyResult())
     private val currentPackageName = AtomicReference("")
 
     // Scroll tracking & non-starving scan state
     private val cumulativeScrollX = AtomicInteger(0)
     private val cumulativeScrollY = AtomicInteger(0)
-    private val lastKnownScrollY = AtomicInteger(-1)
-    private val lastScrollTreeCheckAtMs = AtomicLong(0L)
     private val isPeriodicScrollScanQueued = AtomicBoolean(false)
     private val isPeriodicContentScanQueued = AtomicBoolean(false)
-
-    // Verified clean photo rects (shifted with scroll so clean photos aren't re-covered while scrolling)
-    private val verifiedCleanRectsLock = Any()
-    private val verifiedCleanRects = mutableListOf<Rect>()
+    private val isOverlayHiddenForCapture = AtomicBoolean(false)
 
     private val isScreenshotInFlight = AtomicBoolean(false)
     private val rescanRequestedAfterFlight = AtomicBoolean(false)
@@ -131,6 +126,7 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
                 lastErrorAtMillis = if (analyzer.mlInitError != null) System.currentTimeMillis() else it.lastErrorAtMillis
             )
         }
+        defaultLauncherPackages.set(resolveDefaultLauncherPackages())
         analyzer.mlInitError?.let { err ->
             logDiagnosticError("ML Kit Init", err)
         }
@@ -172,8 +168,11 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
         val previousPkg = currentPackageName.getAndSet(pkg)
         _activePackageFlow.value = pkg
 
-        // Never overlay our own Tznius Guard UI or SystemUI notification shade
-        if (pkg == applicationContext.packageName || pkg == "com.android.systemui") {
+        // Never overlay our own Tznius Guard UI, SystemUI, or Home Screen launchers/widgets
+        if (pkg == applicationContext.packageName ||
+            pkg == "com.android.systemui" ||
+            AccessibilityTreePolicyEngine.isLauncherPackage(pkg, defaultLauncherPackages.get())
+        ) {
             cancelPendingPhotoScans()
             clearAllCoversAndScrollState()
             return
@@ -196,17 +195,20 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
         val settings = latestSettings.get()
         updateDiagnostics { it.copy(activePackage = pkg) }
 
-        // === SCROLL-PROOF HANDLING ===
-        // NEVER wipe active masks on scroll! Translate them in real time, pre-cover newly entering
-        // unverified photo frames, and keep non-starving periodic ML scans running during long scrolls!
+        // === ZERO-LAG SCROLL HANDLING ===
+        // Synchronously re-query ImageView screen bounds on every scroll event so masks stay locked
+        // 1:1 onto scrolling images, and debounce ONLY the heavier ML Kit takeScreenshot() call.
         if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
             handleScrollEvent(event, pkg, screenW, screenH, density, settings)
             return
         }
 
-        // Fast (~2ms) zero-OCR UI-tree policy pass
+        // Fast (~2ms) zero-OCR UI-tree policy pass (excludes own package & launcher windows)
         val root = resolveActiveRoot(pkg) ?: return
-        val snapshots = AccessibilityTreePolicyEngine.extractSnapshots(root)
+        val snapshots = AccessibilityTreePolicyEngine.extractSnapshots(
+            root = root,
+            excludedPackages = excludedTreePackages()
+        )
         val treeResult = AccessibilityTreePolicyEngine.evaluateTree(
             packageName = pkg,
             nodes = snapshots,
@@ -214,7 +216,8 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
             screenHeight = screenH,
             density = density,
             settings = settings,
-            isAdminUnlocked = isAdminUnlocked.get()
+            isAdminUnlocked = isAdminUnlocked.get(),
+            launcherPackages = defaultLauncherPackages.get()
         )
         latestTreeResult.set(treeResult)
 
@@ -276,8 +279,10 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
         }
 
         // 3. Apply instant UI-tree covers (Muse AI floating buttons + non-Jewish text + custom words)
-        overlayView?.updateUiMasks(treeResult.uiCoverMasks)
-        updateLiveMaskCount()
+        if (!isOverlayHiddenForCapture.get()) {
+            overlayView?.updateUiMasks(treeResult.uiCoverMasks)
+            updateLiveMaskCount()
+        }
 
         if (treeResult.nonJewishTextMatchCount > 0 || treeResult.customWordMatchCount > 0) {
             logEventThrottled(
@@ -289,19 +294,32 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
             )
         }
 
-        // 4. Schedule event-driven ML Kit photo inspection ONLY if this app is in VisionAppScope
+        // 4. Handle photo covers & schedule event-driven ML Kit inspection ONLY if this app is in VisionAppScope
         if (shouldInspectPhotosInPackage(pkg, settings.visionAppScope) &&
             treeResult.hasInspectableMediaOrViewport
         ) {
-            // Pre-cover brand-new unverified explicit photo containers immediately when opening a screen
-            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                applyPendingPhotoShields(treeResult, settings, isActivelyScrolling = false, hasScrollDelta = true)
+            if (!isOverlayHiddenForCapture.get()) {
+                if (settings.visualFilterMode == VisualFilterMode.BLOCK_ALL_PHOTOS &&
+                    treeResult.candidatePhotoBounds.isNotEmpty()
+                ) {
+                    // Instant 1:1 photo covers in Hide All Photos mode (never draws "Scanning..." in ML modes!)
+                    applyInstantBlockAllPhotoCovers(treeResult, settings)
+                } else if (treeResult.candidatePhotoBounds.isNotEmpty()) {
+                    // Keep active ML photo/skin covers snapped to exact container bounds during layout updates
+                    overlayView?.snapPhotoMasksToBounds(treeResult.candidatePhotoBounds, screenW, screenH)
+                    updateLiveMaskCount()
+                }
             }
-            // Schedule BOTH a non-starving periodic scan (prevents animated apps/tickers from starving scans)
-            // and a crisp settle scan after window updates pause
-            schedulePeriodicContentScan()
-            scheduleSettlePhotoScan(CONTENT_SETTLE_DEBOUNCE_MS)
-        } else {
+
+            // In BLOCK_ALL_PHOTOS with explicit native ImageViews and no WebView canvas, no screenshot is needed
+            val needsScreenshotScan = !(settings.visualFilterMode == VisualFilterMode.BLOCK_ALL_PHOTOS &&
+                !treeResult.hasWebViewOrBrowserCanvas &&
+                treeResult.candidatePhotoBounds.isNotEmpty())
+            if (needsScreenshotScan) {
+                schedulePeriodicContentScan()
+                scheduleSettlePhotoScan(CONTENT_SETTLE_DEBOUNCE_MS)
+            }
+        } else if (!isOverlayHiddenForCapture.get()) {
             overlayView?.clearPhotoMasks()
             updateLiveMaskCount()
         }
@@ -317,150 +335,103 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
     ) {
         if (!shouldInspectPhotosInPackage(pkg, settings.visionAppScope)) return
 
-        // 1. Compute exact pixel scroll delta
+        // 1. Apply exact API 28+ pixel scroll delta (avoid inaccurate event.scrollY units/drift)
         var dx = 0
         var dy = 0
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             dx = event.scrollDeltaX
             dy = event.scrollDeltaY
         }
-        if (dx == 0 && dy == 0 && event.scrollY >= 0) {
-            val prevY = lastKnownScrollY.getAndSet(event.scrollY)
-            if (prevY >= 0) {
-                val delta = event.scrollY - prevY
-                if (abs(delta) in 1..2000) {
-                    dy = delta
-                }
-            }
-        } else if (event.scrollY >= 0) {
-            lastKnownScrollY.set(event.scrollY)
-        }
 
-        val hasScrollDelta = dx != 0 || dy != 0
-        if (hasScrollDelta) {
+        if (dx != 0 || dy != 0) {
             cumulativeScrollX.addAndGet(dx)
             cumulativeScrollY.addAndGet(dy)
-            // Shift existing covers in lockstep with scrolling images!
-            overlayView?.shiftMasksBy(-dx, -dy, screenWidth, screenHeight)
-            shiftVerifiedCleanRects(-dx, -dy, screenWidth, screenHeight)
-            updateLiveMaskCount()
+            if (!isOverlayHiddenForCapture.get()) {
+                overlayView?.shiftMasksBy(-dx, -dy, screenWidth, screenHeight)
+            }
         }
 
-        // 2. Throttled (~65ms) lightweight UI-tree refresh during scrolling to instantly pre-cover
-        //    newly entering unverified photo containers (ImageView + Chrome android.widget.Image)
-        val now = System.currentTimeMillis()
-        if (now - lastScrollTreeCheckAtMs.get() >= SCROLL_TREE_REFRESH_MS) {
-            lastScrollTreeCheckAtMs.set(now)
+        // 2. Synchronously re-query visible ImageView / media node bounds on EVERY scroll event
+        //    with ZERO debounce so masks stay locked 1:1 onto scrolling images!
+        var scrollTree: TreePolicyResult? = null
+        if (!isOverlayHiddenForCapture.get()) {
             val root = resolveActiveRoot(pkg)
             if (root != null) {
-                val snapshots = AccessibilityTreePolicyEngine.extractSnapshots(root)
-                val scrollTree = AccessibilityTreePolicyEngine.evaluateTree(
+                val snapshots = AccessibilityTreePolicyEngine.extractSnapshots(
+                    root = root,
+                    excludedPackages = excludedTreePackages()
+                )
+                val evaluated = AccessibilityTreePolicyEngine.evaluateTree(
                     packageName = pkg,
                     nodes = snapshots,
                     screenWidth = screenWidth,
                     screenHeight = screenHeight,
                     density = density,
                     settings = settings,
-                    isAdminUnlocked = isAdminUnlocked.get()
+                    isAdminUnlocked = isAdminUnlocked.get(),
+                    launcherPackages = defaultLauncherPackages.get()
                 )
-                latestTreeResult.set(scrollTree)
-                overlayView?.updateUiMasks(scrollTree.uiCoverMasks)
-                applyPendingPhotoShields(
-                    tree = scrollTree,
-                    settings = settings,
-                    isActivelyScrolling = true,
-                    hasScrollDelta = hasScrollDelta
-                )
+                scrollTree = evaluated
+                latestTreeResult.set(evaluated)
+                overlayView?.updateUiMasks(evaluated.uiCoverMasks)
+
+                if (settings.visualFilterMode == VisualFilterMode.BLOCK_ALL_PHOTOS) {
+                    if (evaluated.candidatePhotoBounds.isNotEmpty()) {
+                        applyInstantBlockAllPhotoCovers(evaluated, settings)
+                    } else if (!evaluated.hasWebViewOrBrowserCanvas) {
+                        overlayView?.clearPhotoMasks()
+                    }
+                } else if (evaluated.candidatePhotoBounds.isNotEmpty()) {
+                    // Snap active ML photo/skin masks directly onto freshly queried getBoundsInScreen() rects
+                    overlayView?.snapPhotoMasksToBounds(evaluated.candidatePhotoBounds, screenWidth, screenHeight)
+                }
             }
+            updateLiveMaskCount()
         }
 
-        // 3. Schedule BOTH:
-        //    - A non-starving periodic scan during continuous slow scroll (fires every ~1.05s)
-        //    - A crisp settle scan 160ms after scrolling stops
-        schedulePeriodicMidScrollScan()
-        scheduleSettlePhotoScan(SCROLL_SETTLE_DEBOUNCE_MS)
+        // 3. Debounce ONLY the heavier ML Kit takeScreenshot() call (150ms after scroll settles)
+        val tree = scrollTree ?: latestTreeResult.get()
+        val needsScreenshotScan = !(settings.visualFilterMode == VisualFilterMode.BLOCK_ALL_PHOTOS &&
+            !tree.hasWebViewOrBrowserCanvas &&
+            tree.candidatePhotoBounds.isNotEmpty())
+        if (needsScreenshotScan) {
+            schedulePeriodicMidScrollScan()
+            scheduleSettlePhotoScan(SCROLL_SETTLE_DEBOUNCE_MS)
+        }
     }
 
     /**
-     * Places instant solid opaque shields ONLY over newly entering unverified photo frames while
-     * scrolling (so clean text, whiteboards, and already-verified clean photos stay 100% visible).
+     * Immediately covers all candidate photo containers ONLY in [VisualFilterMode.BLOCK_ALL_PHOTOS].
+     * Never draws opaque "Scanning..." boxes in ML-analyzed modes (SKIN_FILTERING / REMOVE_QUESTIONABLE_PHOTOS)
+     * so takeScreenshot() can never self-occlude and misclassify real photos as clean!
      */
-    private fun applyPendingPhotoShields(
+    private fun applyInstantBlockAllPhotoCovers(
         tree: TreePolicyResult,
-        settings: GuardSettingsSnapshot,
-        isActivelyScrolling: Boolean,
-        hasScrollDelta: Boolean
+        settings: GuardSettingsSnapshot
     ) {
+        if (settings.visualFilterMode != VisualFilterMode.BLOCK_ALL_PHOTOS) return
         val overlay = overlayView ?: return
-        val existingPhotoRects = overlay.currentPhotoMaskRects()
-        val cleanSnapshot = synchronized(verifiedCleanRectsLock) { verifiedCleanRects.toList() }
-
         val fill = when (settings.patchStyle) {
             PatchStyle.SOLID_BLACK -> Color.BLACK
             PatchStyle.COLOR_MATCHED_SOLID -> Color.rgb(20, 26, 38)
             PatchStyle.FROSTED_BLUR -> Color.rgb(22, 28, 40)
         }
-
-        val pending = mutableListOf<OverlayMaskPatch>()
-        for (rect in tree.candidatePhotoBounds) {
-            val alreadyBlocked = existingPhotoRects.any { rectOverlapRatio(it, rect) > 0.55f }
-            val alreadyVerifiedClean = cleanSnapshot.any { rectOverlapRatio(it, rect) > 0.65f }
-            if (!alreadyBlocked && !alreadyVerifiedClean) {
-                pending.add(
-                    OverlayMaskPatch(
-                        screenRect = rect,
-                        fillColor = fill,
-                        isFullPhotoRemoval = true,
-                        label = if (settings.visualFilterMode == VisualFilterMode.BLOCK_ALL_PHOTOS) {
-                            "Photo Hidden"
-                        } else {
-                            "Scanning..."
-                        }
-                    )
-                )
-            }
-        }
-
-        // Safety fallback: if actively scrolling a browser/WebView that reports NO scrollDelta AND
-        // exposes ZERO android.widget.Image nodes, shield the newly scrolled viewport briefly until settle!
-        if (pending.isEmpty() &&
-            isActivelyScrolling &&
-            !hasScrollDelta &&
-            tree.candidatePhotoBounds.isEmpty() &&
-            tree.hasWebViewOrBrowserCanvas &&
-            tree.webViewContentBounds != null
-        ) {
-            pending.add(
-                OverlayMaskPatch(
-                    screenRect = tree.webViewContentBounds,
-                    fillColor = fill,
-                    isFullPhotoRemoval = true,
-                    label = "Scanning..."
-                )
+        val covers = tree.candidatePhotoBounds.map { rect ->
+            OverlayMaskPatch(
+                screenRect = Rect(rect),
+                fillColor = fill,
+                isFullPhotoRemoval = true,
+                label = "Photo Hidden",
+                containerRect = Rect(rect)
             )
         }
-
-        if (pending.isNotEmpty()) {
-            overlay.updatePendingPhotoMasks(pending, settings.patchStyle)
-            updateLiveMaskCount()
-        }
-    }
-
-    private fun shiftVerifiedCleanRects(dx: Int, dy: Int, screenWidth: Int, screenHeight: Int) {
-        synchronized(verifiedCleanRectsLock) {
-            val iter = verifiedCleanRects.iterator()
-            while (iter.hasNext()) {
-                val r = iter.next()
-                r.offset(dx, dy)
-                if (r.right <= 0 || r.left >= screenWidth || r.bottom <= 0 || r.top >= screenHeight) {
-                    iter.remove()
-                }
-            }
-        }
+        overlay.updatePhotoMasks(covers, settings.patchStyle)
+        updateLiveMaskCount()
     }
 
     private fun shouldInspectPhotosInPackage(pkg: String, scope: VisionAppScope): Boolean {
         if (pkg in AccessibilityTreePolicyEngine.SETTINGS_PACKAGES) return false
+        if (AccessibilityTreePolicyEngine.isLauncherPackage(pkg, defaultLauncherPackages.get())) return false
         return when (scope) {
             VisionAppScope.ALL_FILTERED_APPS -> true
             VisionAppScope.BROWSERS_AND_SOCIAL_ONLY ->
@@ -507,7 +478,11 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
             return
         }
         val pkg = currentPackageName.get()
-        if (pkg.isBlank() || pkg == applicationContext.packageName || pkg == "com.android.systemui") {
+        if (pkg.isBlank() ||
+            pkg == applicationContext.packageName ||
+            pkg == "com.android.systemui" ||
+            AccessibilityTreePolicyEngine.isLauncherPackage(pkg, defaultLauncherPackages.get())
+        ) {
             return
         }
         val settings = latestSettings.get()
@@ -523,7 +498,10 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
         val (screenW, screenH) = getPhysicalScreenSize()
         val density = resources.displayMetrics.density
         val freshTree = if (root != null) {
-            val snapshots = AccessibilityTreePolicyEngine.extractSnapshots(root)
+            val snapshots = AccessibilityTreePolicyEngine.extractSnapshots(
+                root = root,
+                excludedPackages = excludedTreePackages()
+            )
             AccessibilityTreePolicyEngine.evaluateTree(
                 packageName = pkg,
                 nodes = snapshots,
@@ -531,10 +509,13 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
                 screenHeight = screenH,
                 density = density,
                 settings = settings,
-                isAdminUnlocked = isAdminUnlocked.get()
+                isAdminUnlocked = isAdminUnlocked.get(),
+                launcherPackages = defaultLauncherPackages.get()
             ).also {
                 latestTreeResult.set(it)
-                overlayView?.updateUiMasks(it.uiCoverMasks)
+                if (!isOverlayHiddenForCapture.get()) {
+                    overlayView?.updateUiMasks(it.uiCoverMasks)
+                }
             }
         } else {
             // Even if an app hides its Accessibility tree momentarily, scan the main viewport
@@ -565,24 +546,10 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
             !freshTree.hasWebViewOrBrowserCanvas &&
             freshTree.candidatePhotoBounds.isNotEmpty()
         ) {
-            val fill = when (settings.patchStyle) {
-                PatchStyle.SOLID_BLACK -> Color.BLACK
-                PatchStyle.COLOR_MATCHED_SOLID -> Color.rgb(20, 26, 38)
-                PatchStyle.FROSTED_BLUR -> Color.rgb(22, 28, 40)
-            }
-            val instantPatches = freshTree.candidatePhotoBounds.map { rect ->
-                OverlayMaskPatch(
-                    screenRect = rect,
-                    fillColor = fill,
-                    isFullPhotoRemoval = true,
-                    label = "Photo Hidden"
-                )
-            }
             updateDiagnostics {
-                it.copy(imagesEvaluated = it.imagesEvaluated + instantPatches.size)
+                it.copy(imagesEvaluated = it.imagesEvaluated + freshTree.candidatePhotoBounds.size)
             }
-            overlayView?.updatePhotoMasks(instantPatches, settings.patchStyle)
-            updateLiveMaskCount()
+            applyInstantBlockAllPhotoCovers(freshTree, settings)
             return
         }
 
@@ -593,12 +560,32 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
 
         val overlay = overlayView
         val hadVisibleMasks = overlay != null && overlay.hasAnyMasks()
-        if (hadVisibleMasks) {
-            // Hide our own overlay for 1 single frame (~18ms) so ML Kit inspects clean underlying pixels
-            overlay?.visibility = View.INVISIBLE
-            mainHandler.postDelayed({ captureAndAnalyzeScreenshot(pkg, freshTree, settings) }, 18L)
+        if (hadVisibleMasks && overlay != null) {
+            // Hide our own overlay completely and wait for 2 Choreographer frame commits + settle delay
+            // so SurfaceFlinger flushes the overlay-free frame BEFORE takeScreenshot() captures pixels!
+            isOverlayHiddenForCapture.set(true)
+            overlay.alpha = 0f
+            overlay.visibility = View.INVISIBLE
+            overlay.invalidate()
+            overlay.postOnAnimation {
+                overlay.postOnAnimation {
+                    mainHandler.postDelayed(
+                        { captureAndAnalyzeScreenshot(pkg, freshTree, settings) },
+                        OVERLAY_HIDE_SETTLE_MS
+                    )
+                }
+            }
         } else {
             captureAndAnalyzeScreenshot(pkg, freshTree, settings)
+        }
+    }
+
+    private fun restoreOverlayVisibilityNow() {
+        isOverlayHiddenForCapture.set(false)
+        overlayView?.let { ov ->
+            ov.alpha = 1f
+            ov.visibility = View.VISIBLE
+            ov.invalidate()
         }
     }
 
@@ -608,7 +595,7 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
         settings: GuardSettingsSnapshot
     ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            overlayView?.visibility = View.VISIBLE
+            restoreOverlayVisibilityNow()
             isScreenshotInFlight.set(false)
             return
         }
@@ -624,7 +611,7 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
                 mainExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
-                        overlayView?.visibility = View.VISIBLE
+                        restoreOverlayVisibilityNow()
                         val hwBuffer = screenshot.hardwareBuffer
                         val colorSpace = screenshot.colorSpace
                         mlExecutor.execute {
@@ -709,18 +696,14 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
                                 val compensatedPatches = report.patches
                                     .map { it.shifted(-driftX, -driftY) }
                                     .filter { it.isVisibleWithin(screenW, screenH) }
-                                val compensatedClean = report.cleanPhotoRects
-                                    .map { Rect(it).apply { offset(-driftX, -driftY) } }
-                                    .filter { it.right > 0 && it.left < screenW && it.bottom > 0 && it.top < screenH }
-
-                                synchronized(verifiedCleanRectsLock) {
-                                    verifiedCleanRects.clear()
-                                    verifiedCleanRects.addAll(compensatedClean)
-                                }
 
                                 mainHandler.post {
-                                    if (currentPackageName.get() == targetPkg) {
+                                    if (currentPackageName.get() == targetPkg && !isOverlayHiddenForCapture.get()) {
                                         overlayView?.updatePhotoMasks(compensatedPatches, settings.patchStyle)
+                                        val latestBounds = latestTreeResult.get().candidatePhotoBounds
+                                        if (latestBounds.isNotEmpty() && (driftX != 0 || driftY != 0)) {
+                                            overlayView?.snapPhotoMasksToBounds(latestBounds, screenW, screenH)
+                                        }
                                         updateLiveMaskCount()
                                     }
                                 }
@@ -749,7 +732,7 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
                     }
 
                     override fun onFailure(errorCode: Int) {
-                        overlayView?.visibility = View.VISIBLE
+                        restoreOverlayVisibilityNow()
                         isScreenshotInFlight.set(false)
                         if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
                             scheduleSettlePhotoScan(MIN_SCREENSHOT_INTERVAL_MS)
@@ -764,7 +747,7 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
                 }
             )
         }.onFailure { err ->
-            overlayView?.visibility = View.VISIBLE
+            restoreOverlayVisibilityNow()
             overlayView?.clearPendingPhotoMasks()
             isScreenshotInFlight.set(false)
             val msg = "takeScreenshot exception: ${err.message ?: err.javaClass.simpleName}"
@@ -822,23 +805,60 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
     }
 
     private fun resolveActiveRoot(targetPkg: String): AccessibilityNodeInfo? {
+        val ownPkg = applicationContext.packageName
+        if (targetPkg == ownPkg) return null
         val primary = runCatching { rootInActiveWindow }.getOrNull()
-        if (primary != null) {
-            val primaryPkg = runCatching { primary.packageName?.toString() }.getOrNull()
-            if (primaryPkg == null || primaryPkg == targetPkg) {
-                return primary
-            }
+        val primaryPkg = primary?.let { runCatching { it.packageName?.toString() }.getOrNull() }
+        if (primary != null && primaryPkg != ownPkg && (primaryPkg == null || primaryPkg == targetPkg)) {
+            return primary
         }
         val allWindows = runCatching { windows }.getOrNull().orEmpty()
         for (win in allWindows) {
+            // Strictly ignore our own TYPE_ACCESSIBILITY_OVERLAY window and non-app windows
+            if (win.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
             if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
             val root = runCatching { win.root }.getOrNull() ?: continue
             val rootPkg = runCatching { root.packageName?.toString() }.getOrNull()
+            if (rootPkg == ownPkg) continue
             if (rootPkg == targetPkg) {
                 return root
             }
         }
-        return primary
+        return if (primaryPkg != ownPkg) primary else null
+    }
+
+    private fun excludedTreePackages(): Set<String> =
+        defaultLauncherPackages.get() + applicationContext.packageName
+
+    private fun resolveDefaultLauncherPackages(): Set<String> {
+        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val pkgs = mutableSetOf<String>()
+        runCatching {
+            val defaultResolve = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.resolveActivity(
+                    homeIntent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            }
+            defaultResolve?.activityInfo?.packageName?.takeIf { it.isNotBlank() }?.let { pkgs.add(it) }
+
+            val allHomes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.queryIntentActivities(
+                    homeIntent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            }
+            for (info in allHomes) {
+                info.activityInfo?.packageName?.takeIf { it.isNotBlank() }?.let { pkgs.add(it) }
+            }
+        }
+        return pkgs
     }
 
     private fun attachAccessibilityOverlay() {
@@ -863,12 +883,14 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                // Critical on Android 11+: disable system-bar inset fitting so canvas (0,0) aligns 1:1
+                // with AccessibilityNodeInfo.getBoundsInScreen() without any status-bar upward shift!
+                fitInsetsTypes = 0
             }
         }
         runCatching {
@@ -920,27 +942,17 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
     }
 
     private fun clearAllCoversAndScrollState() {
-        overlayView?.clearAll()
-        lastKnownScrollY.set(-1)
-        synchronized(verifiedCleanRectsLock) {
-            verifiedCleanRects.clear()
+        isOverlayHiddenForCapture.set(false)
+        overlayView?.let { ov ->
+            ov.alpha = 1f
+            ov.visibility = View.VISIBLE
+            ov.clearAll()
         }
         updateLiveMaskCount()
     }
 
     private fun updateLiveMaskCount() {
         _activeMaskCountFlow.value = overlayView?.totalMaskCount() ?: 0
-    }
-
-    private fun rectOverlapRatio(a: Rect, b: Rect): Float {
-        val interL = max(a.left, b.left)
-        val interT = max(a.top, b.top)
-        val interR = min(a.right, b.right)
-        val interB = min(a.bottom, b.bottom)
-        if (interR <= interL || interB <= interT) return 0f
-        val interArea = (interR - interL).toFloat() * (interB - interT).toFloat()
-        val minArea = min(a.width() * a.height(), b.width() * b.height()).coerceAtLeast(1).toFloat()
-        return interArea / minArea
     }
 
     private fun isKeyboardImePackage(pkg: String): Boolean {
@@ -1007,9 +1019,9 @@ class TzniusAccessibilityShieldService : AccessibilityService() {
 
     companion object {
         private const val TAG = "TzniusAccessibility"
-        private const val CONTENT_SETTLE_DEBOUNCE_MS = 200L
-        private const val SCROLL_SETTLE_DEBOUNCE_MS = 160L
-        private const val SCROLL_TREE_REFRESH_MS = 65L
+        private const val CONTENT_SETTLE_DEBOUNCE_MS = 180L
+        private const val SCROLL_SETTLE_DEBOUNCE_MS = 150L
+        private const val OVERLAY_HIDE_SETTLE_MS = 34L
         private const val MIN_SCREENSHOT_INTERVAL_MS = 1050L
         private const val GLOBAL_ACTION_THROTTLE_MS = 700L
         private const val LOG_THROTTLE_MS = 8000L

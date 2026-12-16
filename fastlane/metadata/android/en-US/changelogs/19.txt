@@ -1,0 +1,4 @@
+• Fixed "Scanning..." overlay self-occlusion so takeScreenshot() always captures clean underlying photos instead of dark placeholders
+• Fixed TYPE_ACCESSIBILITY_OVERLAY vertical alignment (fitInsetsTypes=0 + display cutout support) and synchronous zero-debounce scroll tracking
+• Improved detection of close-up cropped torsos, crowd/group shots, and medium-shot thumbnails (short-edge upscaling to 320px + headless contiguous skin fallback)
+• Excluded home screen launchers, app icons, and small <96dp widget images from photo masking

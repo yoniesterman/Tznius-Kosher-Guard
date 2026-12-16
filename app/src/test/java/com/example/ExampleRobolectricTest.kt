@@ -1269,4 +1269,175 @@ class ExampleRobolectricTest {
         assertEquals("Overlay onDraw must fire diagnostic callback once per drawn mask batch", 1, drawnCallbacks)
         bmp.recycle()
     }
+
+    @Test
+    fun `headless close-up torso with natural shading is flagged while flat beige logo stays clean`() {
+        val w = 160
+        val h = 160
+        val bgColor = android.graphics.Color.rgb(242, 245, 248)
+        val pixels = IntArray(w * h) { bgColor }
+        val emptyMask = FloatArray(w * h) { 0.04f }
+
+        // Shaded close-up cropped torso / belly (~30% of image area) with no visible head/pose/selfie mask
+        for (y in 40 until 130) {
+            for (x in 35 until 125) {
+                val shade = ((x - 80) * (x - 80) + (y - 85) * (y - 85)) / 180
+                val r = (224 - shade).coerceIn(170, 232)
+                val g = (174 - shade).coerceIn(124, 185)
+                val b = (142 - shade).coerceIn(96, 152)
+                pixels[y * w + x] = android.graphics.Color.rgb(r, g, b)
+            }
+        }
+
+        val torsoEval = com.example.vision.TzniusAnatomyAnalyzer.evaluateAnatomy(
+            pixels = pixels,
+            w = w,
+            h = h,
+            personMask = emptyMask,
+            maskW = w,
+            maskH = h,
+            faceRects = emptyList(),
+            pose = null,
+            strictness = com.example.data.model.VisionStrictness.STANDARD,
+            isExactPhotoContainer = true
+        )
+        assertTrue(
+            "Headless close-up cropped torso/belly with natural photographic shading must be flagged",
+            torsoEval.isQuestionable
+        )
+
+        // Flat solid warm beige logo (zero shading variance, no person signal) must remain clean!
+        val flatLogoPixels = IntArray(w * h) { android.graphics.Color.rgb(225, 175, 140) }
+        val logoEval = com.example.vision.TzniusAnatomyAnalyzer.evaluateAnatomy(
+            pixels = flatLogoPixels,
+            w = w,
+            h = h,
+            personMask = emptyMask,
+            maskW = w,
+            maskH = h,
+            faceRects = emptyList(),
+            pose = null,
+            strictness = com.example.data.model.VisionStrictness.STANDARD,
+            isExactPhotoContainer = true
+        )
+        assertFalse("Flat solid-color beige logo must still stay clean", logoEval.isQuestionable)
+    }
+
+    @Test
+    fun `crowd low-confidence silhouette at 4_5 percent area and 0_40 confidence is flagged`() {
+        val w = 200
+        val h = 200
+        val bgColor = android.graphics.Color.rgb(235, 240, 246)
+        val skinColor = android.graphics.Color.rgb(218, 170, 140)
+        val pixels = IntArray(w * h) { bgColor }
+        val personMask = FloatArray(w * h) { 0.02f }
+
+        // Small crowd figure occupying ~4.5% of image (42x43 = 1806 / 40000 = 4.5%) at 0.40 confidence
+        for (y in 80 until 123) {
+            for (x in 80 until 122) {
+                personMask[y * w + x] = 0.40f
+                pixels[y * w + x] = skinColor
+            }
+        }
+
+        val eval = com.example.vision.TzniusAnatomyAnalyzer.evaluateAnatomy(
+            pixels = pixels,
+            w = w,
+            h = h,
+            personMask = personMask,
+            maskW = w,
+            maskH = h,
+            faceRects = emptyList(),
+            pose = null,
+            strictness = com.example.data.model.VisionStrictness.STANDARD,
+            isExactPhotoContainer = true
+        )
+        assertTrue(
+            "Crowd/group silhouette at 4.5% area and 0.40 confidence must be flagged",
+            eval.isQuestionable
+        )
+    }
+
+    @Test
+    fun `launcher packages and small 96dp icons are excluded and overlay snaps masks cleanly to fresh scroll bounds`() {
+        val settings = com.example.security.GuardSettingsSnapshot()
+
+        // 1. Default home screen launcher must produce empty TreePolicyResult (no photo covers or fallback viewport)
+        val launcherNodes = listOf(
+            com.example.accessibility.AccessibilityNodeSnapshot(
+                className = "android.widget.ImageView",
+                viewIdResourceName = "com.google.android.apps.nexuslauncher:id/widget_preview",
+                text = "",
+                contentDescription = "Photo widget",
+                boundsInScreen = android.graphics.Rect(40, 200, 540, 700)
+            )
+        )
+        val launcherResult = com.example.accessibility.AccessibilityTreePolicyEngine.evaluateTree(
+            packageName = "com.google.android.apps.nexuslauncher",
+            nodes = launcherNodes,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            density = 3f,
+            settings = settings,
+            isAdminUnlocked = false,
+            launcherPackages = setOf("com.google.android.apps.nexuslauncher")
+        )
+        assertTrue(launcherResult.candidatePhotoBounds.isEmpty())
+        assertFalse(launcherResult.hasInspectableMediaOrViewport)
+
+        // 2. Small app icons / avatars under 96dp (<288px at density=3) must be excluded while real photos (>=96dp) pass
+        val mixedAppNodes = listOf(
+            com.example.accessibility.AccessibilityNodeSnapshot(
+                className = "android.widget.ImageView",
+                viewIdResourceName = "com.news.app:id/small_icon",
+                text = "",
+                contentDescription = "Icon",
+                boundsInScreen = android.graphics.Rect(20, 200, 280, 460) // 260x260px (~86.6dp < 96dp)
+            ),
+            com.example.accessibility.AccessibilityNodeSnapshot(
+                className = "android.widget.ImageView",
+                viewIdResourceName = "com.news.app:id/article_photo",
+                text = "",
+                contentDescription = "Article photo",
+                boundsInScreen = android.graphics.Rect(40, 500, 840, 1100) // 800x600px
+            )
+        )
+        val newsResult = com.example.accessibility.AccessibilityTreePolicyEngine.evaluateTree(
+            packageName = "com.news.app",
+            nodes = mixedAppNodes,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            density = 3f,
+            settings = settings,
+            isAdminUnlocked = false
+        )
+        assertEquals("Only >=96dp ImageView should be treated as a candidate photo", 1, newsResult.candidatePhotoBounds.size)
+        assertEquals(android.graphics.Rect(40, 500, 840, 1100), newsResult.candidatePhotoBounds.first())
+
+        // 3. AccessibilityOverlayView.snapPhotoMasksToBounds locks both full-photo and skin-strip masks onto scrolled bounds
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val overlay = com.example.accessibility.AccessibilityOverlayView(context)
+        val initialContainer = android.graphics.Rect(40, 500, 840, 1100)
+        val initialSkinRect = android.graphics.Rect(200, 680, 620, 920)
+        overlay.updatePhotoMasks(
+            masks = listOf(
+                com.example.accessibility.OverlayMaskPatch(
+                    screenRect = initialSkinRect,
+                    fillColor = android.graphics.Color.BLACK,
+                    isFullPhotoRemoval = false,
+                    subRects = listOf(android.graphics.Rect(200, 680, 620, 760)),
+                    containerRect = initialContainer
+                )
+            ),
+            style = com.example.data.model.PatchStyle.SOLID_BLACK
+        )
+        val scrolledContainer = android.graphics.Rect(40, 320, 840, 920) // scrolled up by 180px
+        overlay.snapPhotoMasksToBounds(
+            freshBounds = listOf(scrolledContainer),
+            screenWidth = 1080,
+            screenHeight = 2400
+        )
+        val snapped = overlay.currentPhotoMaskRects().first()
+        assertEquals("Skin patch must snap upward by exact 180px container delta", android.graphics.Rect(200, 500, 620, 740), snapped)
+    }
 }

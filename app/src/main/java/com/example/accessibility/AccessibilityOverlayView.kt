@@ -17,17 +17,38 @@ data class OverlayMaskPatch(
     val isFullPhotoRemoval: Boolean = false,
     val isSolidBlackout: Boolean = false,
     val label: String? = null,
-    val subRects: List<Rect> = emptyList()
+    val subRects: List<Rect> = emptyList(),
+    val containerRect: Rect = screenRect
 ) {
     fun shifted(dx: Int, dy: Int): OverlayMaskPatch {
         if (dx == 0 && dy == 0) return this
         val movedRect = Rect(screenRect).apply { offset(dx, dy) }
+        val movedContainer = Rect(containerRect).apply { offset(dx, dy) }
         val movedSubs = if (subRects.isEmpty()) {
             emptyList()
         } else {
             subRects.map { Rect(it).apply { offset(dx, dy) } }
         }
-        return copy(screenRect = movedRect, subRects = movedSubs)
+        return copy(screenRect = movedRect, subRects = movedSubs, containerRect = movedContainer)
+    }
+
+    fun snappedToContainer(freshContainer: Rect): OverlayMaskPatch {
+        val dx = freshContainer.left - containerRect.left
+        val dy = freshContainer.top - containerRect.top
+        if (isFullPhotoRemoval) {
+            return copy(
+                screenRect = Rect(freshContainer),
+                containerRect = Rect(freshContainer),
+                subRects = emptyList()
+            )
+        }
+        val movedRect = Rect(screenRect).apply { offset(dx, dy) }
+        val movedSubs = subRects.map { Rect(it).apply { offset(dx, dy) } }
+        return copy(
+            screenRect = movedRect,
+            subRects = movedSubs,
+            containerRect = Rect(freshContainer)
+        )
     }
 
     fun isVisibleWithin(screenWidth: Int, screenHeight: Int): Boolean {
@@ -148,6 +169,73 @@ class AccessibilityOverlayView(context: Context) : View(context) {
         if (changed) {
             postInvalidate()
         }
+    }
+
+    /**
+     * Snaps active photo masks directly onto freshly queried getBoundsInScreen() container rects
+     * during scrolling so covers never drift upward or lag behind scrolling ImageViews.
+     */
+    fun snapPhotoMasksToBounds(
+        freshBounds: List<Rect>,
+        screenWidth: Int,
+        screenHeight: Int
+    ) {
+        val current = photoMasks
+        if (current.isEmpty() || freshBounds.isEmpty()) return
+
+        var changed = false
+        val updated = current.map { patch ->
+            val best = findBestMatchingContainer(patch.containerRect, freshBounds)
+            if (best != null && (best != patch.containerRect)) {
+                changed = true
+                patch.snappedToContainer(best)
+            } else {
+                patch
+            }
+        }.filter { it.isVisibleWithin(screenWidth, screenHeight) }
+
+        if (changed || updated.size != current.size) {
+            photoMasks = updated
+            postInvalidate()
+        }
+    }
+
+    private fun findBestMatchingContainer(target: Rect, candidates: List<Rect>): Rect? {
+        var bestRect: Rect? = null
+        var bestScore = 0f
+        val targetW = target.width().coerceAtLeast(1)
+        val targetH = target.height().coerceAtLeast(1)
+        for (c in candidates) {
+            // Require similar horizontal span & width so we match the same ImageView as it scrolls vertically
+            val dxLeft = kotlin.math.abs(c.left - target.left)
+            val dWidth = kotlin.math.abs(c.width() - targetW)
+            if (dxLeft > maxOf(48, targetW / 4) || dWidth > maxOf(48, targetW / 4)) continue
+
+            val interL = maxOf(target.left, c.left)
+            val interT = maxOf(target.top, c.top)
+            val interR = min(target.right, c.right)
+            val interB = min(target.bottom, c.bottom)
+            val overlap = if (interR > interL && interB > interT) {
+                val interArea = (interR - interL).toFloat() * (interB - interT).toFloat()
+                val minArea = min(targetW * targetH, c.width() * c.height()).coerceAtLeast(1).toFloat()
+                interArea / minArea
+            } else {
+                0f
+            }
+            val dy = kotlin.math.abs(c.centerY() - target.centerY())
+            val score = if (overlap > 0.25f) {
+                overlap + 1f
+            } else if (dy < maxOf(targetH, 280)) {
+                1f - (dy.toFloat() / maxOf(targetH, 280).toFloat())
+            } else {
+                0f
+            }
+            if (score > bestScore) {
+                bestScore = score
+                bestRect = c
+            }
+        }
+        return if (bestScore >= 0.45f) bestRect else null
     }
 
     fun currentPhotoMaskRects(): List<Rect> = photoMasks.map { it.screenRect }

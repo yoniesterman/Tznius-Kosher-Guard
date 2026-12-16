@@ -21,6 +21,7 @@ import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.Segmenter
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
@@ -255,11 +256,18 @@ class RegularAppPhotoAnalyzer {
             Log.w(TAG, "Bitmap crop failed: ${err.message}")
         }.getOrNull() ?: return RegionInspectionOutcome(error = "Bitmap crop failed (${regW}x${regH})")
 
-        val maxDim = if (isExactPhotoContainer) 288 else 384
-        val scale = min(1f, maxDim.toFloat() / max(regW, regH).toFloat())
+        val shortEdge = min(regW, regH).toFloat()
+        val longEdge = max(regW, regH).toFloat()
+        val maxLongEdge = if (isExactPhotoContainer) 640f else 720f
+        // Upscale small/medium thumbnails so crowd figures and medium shots have >= 320px short edge for ML Kit Pose/Face
+        val scale = if (shortEdge < MIN_SHORT_EDGE_PX) {
+            min(MIN_SHORT_EDGE_PX / shortEdge, maxLongEdge / longEdge)
+        } else {
+            min(1f, maxLongEdge / longEdge)
+        }
         val scaledW = (regW * scale).toInt().coerceAtLeast(32)
         val scaledH = (regH * scale).toInt().coerceAtLeast(32)
-        val working = if (scale < 0.99f) {
+        val working = if (abs(scale - 1f) > 0.01f) {
             Bitmap.createScaledBitmap(crop, scaledW, scaledH, true).also { crop.recycle() }
         } else {
             crop
@@ -338,8 +346,10 @@ class RegularAppPhotoAnalyzer {
 
             val hadHit = poseSnapshot != null || segHasPerson || faceRects.isNotEmpty()
 
-            // Fast exit if none of the ML models found a person or face at all
-            if (poseSnapshot == null && faceRects.isEmpty() && personMask == null) {
+            // Fast exit ONLY for broad non-exact viewport bands when no ML model found a person/face.
+            // Exact photo containers still pass into TzniusAnatomyAnalyzer so headless close-up torso/belly
+            // photos can be caught by the contiguous skin-region fallback.
+            if (!isExactPhotoContainer && poseSnapshot == null && faceRects.isEmpty() && personMask == null) {
                 return RegionInspectionOutcome(
                     patch = null,
                     evaluated = true,
@@ -445,7 +455,8 @@ class RegularAppPhotoAnalyzer {
                     screenRect = targetScreenRect,
                     fillColor = fillColor,
                     isFullPhotoRemoval = true,
-                    label = "Photo Hidden"
+                    label = "Photo Hidden",
+                    containerRect = if (isExactPhotoContainer) Rect(regionOnScreen) else targetScreenRect
                 )
             }
 
@@ -471,7 +482,8 @@ class RegularAppPhotoAnalyzer {
                     screenRect = bounding,
                     fillColor = fillColor,
                     isFullPhotoRemoval = false,
-                    subRects = strips
+                    subRects = strips,
+                    containerRect = Rect(regionOnScreen)
                 )
             }
         }
@@ -613,6 +625,7 @@ class RegularAppPhotoAnalyzer {
 
     companion object {
         private const val TAG = "RegularAppPhotoAnalyzer"
+        private const val MIN_SHORT_EDGE_PX = 320f
         private const val POSE_TIMEOUT_MS = 3500L
         private const val SEGMENTATION_TIMEOUT_MS = 3500L
         private const val FACE_TIMEOUT_MS = 2500L
