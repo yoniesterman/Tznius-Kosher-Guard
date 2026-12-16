@@ -43,8 +43,19 @@ jobs:
       - name: Prepare Gradle wrapper & debug keystore
         run: |
           chmod +x gradlew
-          if [ -f debug.keystore.base64 ] && [ ! -f debug.keystore ]; then
-            tr -d '\n\r ' < debug.keystore.base64 | base64 -d > debug.keystore
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              tr -d '\n\r ' < debug.keystore.base64 | base64 -d > debug.keystore
+            else
+              echo "Generating debug.keystore for CI debug signing..."
+              keytool -genkeypair -v \
+                -keystore debug.keystore \
+                -storepass android \
+                -keypass android \
+                -alias androiddebugkey \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
           fi
 
       - name: Extract app version metadata
@@ -52,8 +63,8 @@ jobs:
         run: |
           VERSION_CODE=$(grep -E '^[[:space:]]*versionCode[[:space:]]*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]//g')
           VERSION_NAME=$(grep -E '^[[:space:]]*versionName[[:space:]]*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
-          echo "code=${VERSION_CODE:-14}" >> "$GITHUB_OUTPUT"
-          echo "name=${VERSION_NAME:-2.1.2}" >> "$GITHUB_OUTPUT"
+          echo "code=${VERSION_CODE:-15}" >> "$GITHUB_OUTPUT"
+          echo "name=${VERSION_NAME:-2.1.3}" >> "$GITHUB_OUTPUT"
 
       - name: Run unit & Robolectric tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon
