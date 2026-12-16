@@ -1,0 +1,8 @@
+Tznius Guard is a privacy-first, 100% on-device content filter and modesty shield for Android.
+
+Key Features:
+- Local DNS VPN Shield: Blocks unwanted categories, short-form video, bypass proxies, DoH/DoT resolvers, and non-Jewish religious sites with zero third-party telemetry.
+- System-Wide Accessibility Shield: Event-driven on-device ML Kit photo filtering across regular apps (Chrome, WhatsApp, and social/media apps) with zero screen-sharing timer and minimal battery drain. Choose between full questionable photo removal, tight body-skin covering, or hiding all photos.
+- Native WhatsApp Guard: Auto-closes Muse AI / Meta AI chats, masks Muse AI buttons, and redirects WhatsApp Channels/Updates back to Chats.
+- Built-In Tznius Safe Browser: In-stream HTML/image filtering and WhatsApp Web protection.
+- Kid-Proof OS Lockdown: Admin PIN protection, Accessibility anti-tamper guard, scheduled downtime, and optional Android Device Owner lockdown via ADB.

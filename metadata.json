@@ -1,0 +1,6 @@
+{
+  "name": "Tznius Guard",
+  "description": "Local-first content guard with DNS filtering, per-app policies, on-device skin masking, activity analytics, and encrypted policy backups.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

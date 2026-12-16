@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="navy_deep">#FF0D1B2A</color>
+    <color name="navy_surface">#FF16273B</color>
+    <color name="emerald_shield">#FF10B981</color>
+    <color name="emerald_dark">#FF059669</color>
+    <color name="teal_glow">#FF2DD4BF</color>
+    <color name="amber_alert">#FFF59E0B</color>
+    <color name="crimson_block">#FFEF4444</color>
+    <color name="slate_light">#FFF8FAFC</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>

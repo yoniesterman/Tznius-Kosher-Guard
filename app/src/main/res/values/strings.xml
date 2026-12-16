@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Tznius Guard</string>
+    <string name="device_admin_label">Tznius Guard Protection Admin</string>
+    <string name="device_admin_description">Protects Tznius Guard against unauthorized removal, VPN bypass, and safe-boot tampering when configured as Device or Profile Owner.</string>
+    <string name="accessibility_shield_description">Filters questionable photos in regular apps using on-device ML Kit AI without screen-recording timers, blocks WhatsApp Muse AI and Channels, redacts non-Jewish religious text, and guards against disabling protection without Admin PIN.</string>
+
+    <!-- Navigation Tabs -->
+    <string name="nav_status">Status</string>
+    <string name="nav_rules">Rules</string>
+    <string name="nav_apps">Apps</string>
+    <string name="nav_activity">Activity</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Notifications -->
+    <string name="notif_channel_vpn_name">DNS Shield Service</string>
+    <string name="notif_channel_vpn_desc">Persistent status notification for local DNS filtering</string>
+    <string name="notif_channel_vision_name">Visual Skin Shield</string>
+    <string name="notif_channel_vision_desc">Active notification while on-device skin masking is running</string>
+    <string name="notif_channel_reboot_name">Reboot Recovery Alerts</string>
+    <string name="notif_channel_reboot_desc">Urgent alerts when Visual Shield needs to be resumed after device reboot</string>
+    <string name="notif_channel_tamper_name">Parent Tamper &amp; Digest Alerts</string>
+    <string name="notif_channel_tamper_desc">Alerts for failed Admin PIN attempts, shield revocations, downtime transitions, and parent digest reminders</string>
+    <string name="notif_vpn_title">Tznius Guard DNS Shield Active</string>
+    <string name="notif_vpn_text">Filtering DNS via AdGuard Family &amp; custom local rules</string>
+    <string name="notif_vision_title">Visual Skin Shield Active</string>
+    <string name="notif_vision_text">On-device real-time masking is protecting your screen</string>
+    <string name="notif_reboot_title">Visual Shield Paused After Reboot</string>
+    <string name="notif_reboot_text">Tap to resume real-time skin masking protection immediately.</string>
+
+    <!-- Security & Lock -->
+    <string name="setup_wizard_title">Set Admin Protection PIN</string>
+    <string name="setup_wizard_subtitle">Create a salted password or PIN to protect rules, app policies, backups, and settings.</string>
+    <string name="unlock_title">Admin Access Locked</string>
+    <string name="unlock_subtitle">Enter your Admin PIN or Password to modify policies and settings.</string>
+    <string name="action_relock_now">Relock Immediately</string>
+    <string name="action_unlock">Unlock</string>
+    <string name="action_change_password">Change Password</string>
+
+    <!-- Visual Gate Modal -->
+    <string name="visual_gate_title">Visual Shield Paused After Reboot</string>
+    <string name="visual_gate_body">Android requires one-tap confirmation after a reboot to re-enable screen capture for real-time skin masking. Tap below to restore full visual protection.</string>
+    <string name="visual_gate_cta">Tap to Resume Visual Shield</string>
+</resources>

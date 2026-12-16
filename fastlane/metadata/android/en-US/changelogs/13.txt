@@ -1,0 +1,4 @@
+Build 13 (v2.1.1):
+- Added GitHub Actions CI/CD workflow for automated testing and signed APK releases
+- Added Fastlane/F-Droid metadata and open-source licensing
+- Includes event-driven System-Wide Accessibility Shield with bundled ML Kit photo filtering, WhatsApp Muse AI & Channels protection, and Local DNS VPN Shield
