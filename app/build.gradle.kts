@@ -16,8 +16,8 @@ android {
     applicationId = "com.scriptedgenius.tzniusguard"
     minSdk = 24
     targetSdk = 36
-    versionCode = 16
-    versionName = "2.2"
+    versionCode = 17
+    versionName = "2.2.1"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

@@ -1,0 +1,2 @@
+Build 17 (v2.2.1):
+- Updated GitHub Actions workflow so a new GitHub Release with the signed APK publishes automatically on every push and build

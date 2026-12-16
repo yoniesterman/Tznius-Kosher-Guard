@@ -118,7 +118,7 @@ jobs:
           retention-days: 90
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        if: github.event_name != 'workflow_dispatch' || inputs.publish_release != false
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}-b{1}', steps.version.outputs.name, steps.version.outputs.code) }}
@@ -126,6 +126,7 @@ jobs:
           generate_release_notes: true
           draft: false
           prerelease: ${{ steps.build.outputs.variant != 'release' }}
+          make_latest: ${{ steps.build.outputs.variant == 'release' && 'true' || 'false' }}
           files: |
             ${{ steps.build.outputs.apk_path }}
             ${{ steps.build.outputs.sha256_path }}
