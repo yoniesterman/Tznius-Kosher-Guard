@@ -120,8 +120,8 @@ enum class RuleAction(val label: String) {
 }
 
 enum class AppPolicyMode(val label: String, val subtitle: String) {
-    FILTERED("Filtered", "DNS filtering & image shield active"),
-    TRUSTED_BYPASS("Trusted / Bypass", "Excluded from VPN & visual overlay"),
+    FILTERED("Hidden", "DNS filtering & Hide All Images active"),
+    TRUSTED_BYPASS("Allowed", "Excluded from VPN & visual overlay"),
     BLOCKED("Blocked", "DNS dropped & package restricted")
 }
 
@@ -133,12 +133,12 @@ enum class AppFilterPolicyMode(
     ALLOWLIST_DEFAULT_FILTER(
         label = "Filter All Except Whitelisted",
         shortLabel = "Allowlist",
-        description = "Every non-system app is filtered by default unless toggled to Whitelisted (Bypass)"
+        description = "Every user-facing app hides all images by default unless toggled to Allowed (Whitelisted)"
     ),
     BLOCKLIST_DEFAULT_ALLOW(
         label = "Allow All Except Blacklisted",
         shortLabel = "Blocklist",
-        description = "Every app runs unfiltered by default unless toggled to Blacklisted (Filtered)"
+        description = "Every app runs unfiltered by default unless toggled to Hidden (Blacklisted)"
     )
 }
 

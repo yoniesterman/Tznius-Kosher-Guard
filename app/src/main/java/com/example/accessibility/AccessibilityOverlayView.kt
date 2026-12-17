@@ -61,20 +61,16 @@ data class OverlayMaskPatch(
 
 /**
  * 100% solid opaque overlay attached via TYPE_ACCESSIBILITY_OVERLAY (zero screen-share timer,
- * zero SYSTEM_ALERT_WINDOW permission required).
+ * zero SYSTEM_ALERT_WINDOW permission required, zero intermediate "Scanning..." box).
  *
- * Keeps three independent layers:
- * - photoMasks: ML Kit verified photo/skin covers (glide smoothly in lockstep with scrolling via [shiftMasksBy])
- * - pendingPhotoMasks: instant solid pre-covers for newly scrolling-in unverified photo frames until ML finishes
+ * Keeps two independent layers:
+ * - photoMasks: instant "Photo Hidden" covers locked 1:1 to Accessibility node bounds
  * - uiMasks: instant UI-tree covers (WhatsApp Muse AI buttons, non-Jewish text, custom words)
  */
 class AccessibilityOverlayView(context: Context) : View(context) {
 
     @Volatile
     private var photoMasks: List<OverlayMaskPatch> = emptyList()
-
-    @Volatile
-    private var pendingPhotoMasks: List<OverlayMaskPatch> = emptyList()
 
     @Volatile
     private var uiMasks: List<OverlayMaskPatch> = emptyList()
@@ -91,8 +87,6 @@ class AccessibilityOverlayView(context: Context) : View(context) {
     private val windowLocation = IntArray(2)
     private val tempRectF = RectF()
 
-    // Standard SRC_OVER with strictly opaque alpha=255 fill guarantees zero bleed-through
-    // while avoiding hardware-accelerated PorterDuff.SRC surface artifacts on OEM GPUs.
     private val solidPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
@@ -114,18 +108,25 @@ class AccessibilityOverlayView(context: Context) : View(context) {
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
-    fun updatePhotoMasks(masks: List<OverlayMaskPatch>, style: PatchStyle) {
-        photoMasks = masks
-        pendingPhotoMasks = emptyList()
+    fun updateAllMasks(
+        photos: List<OverlayMaskPatch>,
+        ui: List<OverlayMaskPatch>,
+        style: PatchStyle
+    ) {
+        val hadAny = photoMasks.isNotEmpty() || uiMasks.isNotEmpty()
+        photoMasks = photos
+        uiMasks = ui
         patchStyle = style
-        if (masks.isNotEmpty()) {
+        if (photos.isNotEmpty() || ui.isNotEmpty()) {
             maskRevision.incrementAndGet()
         }
-        postInvalidate()
+        if (photos.isNotEmpty() || ui.isNotEmpty() || hadAny) {
+            invalidate()
+        }
     }
 
-    fun updatePendingPhotoMasks(masks: List<OverlayMaskPatch>, style: PatchStyle) {
-        pendingPhotoMasks = masks
+    fun updatePhotoMasks(masks: List<OverlayMaskPatch>, style: PatchStyle) {
+        photoMasks = masks
         patchStyle = style
         if (masks.isNotEmpty()) {
             maskRevision.incrementAndGet()
@@ -141,21 +142,11 @@ class AccessibilityOverlayView(context: Context) : View(context) {
         postInvalidate()
     }
 
-    /**
-     * Smoothly translates all active masks in real time during scrolling so covers stay locked
-     * onto their scrolling photos instead of disappearing or lagging behind.
-     */
     fun shiftMasksBy(dx: Int, dy: Int, screenWidth: Int, screenHeight: Int) {
         if (dx == 0 && dy == 0) return
         var changed = false
         if (photoMasks.isNotEmpty()) {
             photoMasks = photoMasks
-                .map { it.shifted(dx, dy) }
-                .filter { it.isVisibleWithin(screenWidth, screenHeight) }
-            changed = true
-        }
-        if (pendingPhotoMasks.isNotEmpty()) {
-            pendingPhotoMasks = pendingPhotoMasks
                 .map { it.shifted(dx, dy) }
                 .filter { it.isVisibleWithin(screenWidth, screenHeight) }
             changed = true
@@ -171,10 +162,6 @@ class AccessibilityOverlayView(context: Context) : View(context) {
         }
     }
 
-    /**
-     * Snaps active photo masks directly onto freshly queried getBoundsInScreen() container rects
-     * during scrolling so covers never drift upward or lag behind scrolling ImageViews.
-     */
     fun snapPhotoMasksToBounds(
         freshBounds: List<Rect>,
         screenWidth: Int,
@@ -206,7 +193,6 @@ class AccessibilityOverlayView(context: Context) : View(context) {
         val targetW = target.width().coerceAtLeast(1)
         val targetH = target.height().coerceAtLeast(1)
         for (c in candidates) {
-            // Require similar horizontal span & width so we match the same ImageView as it scrolls vertically
             val dxLeft = kotlin.math.abs(c.left - target.left)
             val dWidth = kotlin.math.abs(c.width() - targetW)
             if (dxLeft > maxOf(48, targetW / 4) || dWidth > maxOf(48, targetW / 4)) continue
@@ -242,51 +228,35 @@ class AccessibilityOverlayView(context: Context) : View(context) {
 
     fun currentPhotoPatches(): List<OverlayMaskPatch> = photoMasks
 
-    fun fullPhotoRemovalPatches(): List<OverlayMaskPatch> = photoMasks.filter { it.isFullPhotoRemoval }
-
     fun clearPhotoMasks() {
-        if (photoMasks.isNotEmpty() || pendingPhotoMasks.isNotEmpty()) {
+        if (photoMasks.isNotEmpty()) {
             photoMasks = emptyList()
-            pendingPhotoMasks = emptyList()
-            postInvalidate()
-        }
-    }
-
-    fun clearPendingPhotoMasks() {
-        if (pendingPhotoMasks.isNotEmpty()) {
-            pendingPhotoMasks = emptyList()
             postInvalidate()
         }
     }
 
     fun clearAll() {
-        if (photoMasks.isNotEmpty() || pendingPhotoMasks.isNotEmpty() || uiMasks.isNotEmpty()) {
+        if (photoMasks.isNotEmpty() || uiMasks.isNotEmpty()) {
             photoMasks = emptyList()
-            pendingPhotoMasks = emptyList()
             uiMasks = emptyList()
             postInvalidate()
         }
     }
 
-    fun totalMaskCount(): Int = photoMasks.size + pendingPhotoMasks.size + uiMasks.size
+    fun totalMaskCount(): Int = photoMasks.size + uiMasks.size
 
-    fun hasAnyMasks(): Boolean =
-        photoMasks.isNotEmpty() || pendingPhotoMasks.isNotEmpty() || uiMasks.isNotEmpty()
+    fun hasAnyMasks(): Boolean = photoMasks.isNotEmpty() || uiMasks.isNotEmpty()
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val currentPhotos = photoMasks
-        val currentPending = pendingPhotoMasks
         val currentUi = uiMasks
-        if (currentPhotos.isEmpty() && currentPending.isEmpty() && currentUi.isEmpty()) return
+        if (currentPhotos.isEmpty() && currentUi.isEmpty()) return
 
         getLocationOnScreen(windowLocation)
         val offX = windowLocation[0].toFloat()
         val offY = windowLocation[1].toFloat()
 
-        for (patch in currentPending) {
-            drawPatch(canvas, patch, offX, offY)
-        }
         for (patch in currentPhotos) {
             drawPatch(canvas, patch, offX, offY)
         }
@@ -297,7 +267,7 @@ class AccessibilityOverlayView(context: Context) : View(context) {
         val currentRev = maskRevision.get()
         if (currentRev != lastDrawnRevision) {
             lastDrawnRevision = currentRev
-            val count = currentPending.size + currentPhotos.size + currentUi.size
+            val count = currentPhotos.size + currentUi.size
             if (count > 0) {
                 onMasksDrawnListener?.invoke(count)
             }
@@ -308,7 +278,7 @@ class AccessibilityOverlayView(context: Context) : View(context) {
         if (patch.isSolidBlackout) {
             toLocalRectF(patch.screenRect, offX, offY, tempRectF)
             if (tempRectF.width() <= 1f || tempRectF.height() <= 1f) return
-            solidPaint.color = Color.BLACK // 100% opaque alpha=255
+            solidPaint.color = Color.BLACK
             canvas.drawRoundRect(tempRectF, 8f, 8f, solidPaint)
             return
         }
@@ -353,7 +323,6 @@ class AccessibilityOverlayView(context: Context) : View(context) {
                 }
             }
         } else {
-            // Tight fitted 100% opaque skin patches inside anatomical forbidden zone
             solidPaint.color = opaqueColor
             for (sub in patch.subRects) {
                 toLocalRectF(sub, offX, offY, tempRectF)

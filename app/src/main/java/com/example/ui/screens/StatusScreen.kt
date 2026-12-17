@@ -71,6 +71,7 @@ fun StatusScreen(
     onToggleVpn: (Boolean) -> Unit,
     onOpenSafeBrowser: (String?) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenAppInfoSettings: () -> Unit,
     onRequestDeviceAdmin: () -> Unit,
     onActivateKidProofLockdown: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -162,8 +163,11 @@ fun StatusScreen(
                                     val modeBadges = buildList {
                                         if (uiState.isDowntimeActive) add("Downtime Freeze ACTIVE")
                                         if (uiState.settings.browserWhitelistOnlyMode) add("Whitelist-Only ON")
-                                        add(uiState.settings.visualFilterMode.label)
-                                        if (uiState.isAccessibilityShieldActive) add("Zero Timer Pill")
+                                        add(
+                                            if (uiState.settings.nativeHideAllImagesEnabled) "Hide All Images"
+                                            else "Images Unhidden"
+                                        )
+                                        add(uiState.settings.appFilterPolicyMode.shortLabel)
                                         if (uiState.settings.customOcrBlackoutWords.isNotEmpty()) {
                                             add("${uiState.settings.customOcrBlackoutWords.size} custom words")
                                         }
@@ -234,14 +238,12 @@ fun StatusScreen(
             }
         }
 
-        // 1b. Active App Policy & Image Filter Engine Summary
+        // 1b. Active App Policy & Native Shield Summary
         item {
             val policyMode = uiState.settings.appFilterPolicyMode
-            val engineMode = uiState.settings.imageFilterEngineMode
             val filteredCount = uiState.installedApps.count { it.policyMode == AppPolicyMode.FILTERED }
             val whitelistedCount = uiState.installedApps.count { it.policyMode == AppPolicyMode.TRUSTED_BYPASS }
             val blockedCount = uiState.installedApps.count { it.policyMode == AppPolicyMode.BLOCKED }
-            val overrideCount = uiState.installedApps.count { it.imageEngineOverride != null }
 
             Card(
                 modifier = Modifier
@@ -260,7 +262,7 @@ fun StatusScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "App Policy & Image Engine",
+                            text = "App Policy & Image Shield",
                             style = MaterialTheme.typography.titleMedium
                         )
                         Surface(
@@ -268,7 +270,7 @@ fun StatusScreen(
                             color = MaterialTheme.colorScheme.secondaryContainer
                         ) {
                             Text(
-                                text = "${policyMode.shortLabel} • ${engineMode.shortLabel}",
+                                text = policyMode.shortLabel,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
@@ -277,7 +279,16 @@ fun StatusScreen(
                     }
 
                     Text(
-                        text = "Policy: ${policyMode.label}\nEngine: ${engineMode.label}",
+                        text = buildString {
+                            append("Policy: ${policyMode.label}\n")
+                            append(
+                                if (uiState.settings.nativeHideAllImagesEnabled) {
+                                    "Native Shield: Hide All Images (Fast & Reliable)"
+                                } else {
+                                    "Native Shield: Paused (Text & WhatsApp guards active)"
+                                }
+                            )
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -287,7 +298,7 @@ fun StatusScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         TelemetryStatPill(
-                            label = if (policyMode == AppFilterPolicyMode.BLOCKLIST_DEFAULT_ALLOW) "Blacklisted" else "Filtered Apps",
+                            label = if (policyMode == AppFilterPolicyMode.BLOCKLIST_DEFAULT_ALLOW) "Blacklisted" else "Filtered",
                             value = filteredCount.toString(),
                             accent = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.weight(1f)
@@ -303,14 +314,6 @@ fun StatusScreen(
                             value = blockedCount.toString(),
                             accent = MaterialTheme.colorScheme.error,
                             modifier = Modifier.weight(1f)
-                        )
-                    }
-
-                    if (overrideCount > 0) {
-                        Text(
-                            text = "$overrideCount app(s) using custom per-app image engine override",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
                         )
                     }
                 }
@@ -448,7 +451,7 @@ fun StatusScreen(
             }
         }
 
-        // 3b. Live On-Screen Capture & Vision Pipeline Diagnostics
+        // 3b. Accessibility Service Health & Live Foreground Status
         item {
             val diag = uiState.visionDiagnostics
             Card(
@@ -473,29 +476,30 @@ fun StatusScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Analytics,
-                                contentDescription = "Vision Pipeline Diagnostics",
-                                tint = MaterialTheme.colorScheme.primary
+                                contentDescription = "Accessibility Health Indicator",
+                                tint = if (uiState.isAccessibilityShieldActive) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    AmberWarning
+                                }
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Column {
                                 Text(
-                                    text = "Vision Pipeline Diagnostics",
+                                    text = "Accessibility Shield Health",
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Text(
-                                    text = when {
-                                        !uiState.isAccessibilityShieldActive ->
-                                            "Accessibility Shield inactive — enable below to inspect apps"
-                                        diag.mlModelsReady ->
-                                            "Bundled ML Kit Ready (Pose + Face + Selfie)"
-                                        else ->
-                                            "Bundled ML Kit initializing..."
+                                    text = if (uiState.isAccessibilityShieldActive) {
+                                        "Healthy & Active • Zero-Lag Hide-All Ready"
+                                    } else {
+                                        "Inactive — Enable Accessibility & Allow Restricted Settings"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (diag.mlModelsReady && uiState.isAccessibilityShieldActive) {
+                                    color = if (uiState.isAccessibilityShieldActive) {
                                         MaterialTheme.colorScheme.primary
                                     } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                        AmberWarning
                                     }
                                 )
                             }
@@ -507,11 +511,66 @@ fun StatusScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Refresh,
-                                contentDescription = "Reset Diagnostics",
+                                contentDescription = "Reset Counters",
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text("Reset")
+                        }
+                    }
+
+                    // Foreground App Status Pill
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("foreground_app_status_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Foreground App Status",
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = when (diag.activePackageStatus) {
+                                        "Filtered" -> MaterialTheme.colorScheme.primaryContainer
+                                        "Allowed" -> MaterialTheme.colorScheme.tertiaryContainer
+                                        "Blocked" -> MaterialTheme.colorScheme.errorContainer
+                                        else -> MaterialTheme.colorScheme.surfaceVariant
+                                    }
+                                ) {
+                                    Text(
+                                        text = diag.activePackageStatus,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                            if (diag.activePackage.isNotBlank()) {
+                                Text(
+                                    text = diag.activePackage,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (diag.lastExternalPackage.isNotBlank()) {
+                                Text(
+                                    text = "Last external app: ${diag.lastExternalPackage} (${diag.lastExternalStatus})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
 
@@ -520,34 +579,20 @@ fun StatusScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         DiagnosticCounterTile(
-                            label = "Screenshots Captured",
-                            value = diag.screenshotsCaptured.toString(),
+                            label = "Images Hidden",
+                            value = diag.nativeImagesHidden.toString(),
                             accent = MaterialTheme.colorScheme.primary,
                             modifier = Modifier
                                 .weight(1f)
-                                .testTag("diag_screenshots_captured")
+                                .testTag("diag_images_hidden")
                         )
                         DiagnosticCounterTile(
-                            label = "Images Evaluated",
-                            value = diag.imagesEvaluated.toString(),
+                            label = "Scroll Updates",
+                            value = diag.scrollUpdatesHandled.toString(),
                             accent = MaterialTheme.colorScheme.secondary,
                             modifier = Modifier
                                 .weight(1f)
-                                .testTag("diag_images_evaluated")
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        DiagnosticCounterTile(
-                            label = "Pose / Seg Hits",
-                            value = diag.poseOrSegmentationHits.toString(),
-                            accent = MaterialTheme.colorScheme.tertiary,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("diag_pose_seg_hits")
+                                .testTag("diag_scroll_updates")
                         )
                         DiagnosticCounterTile(
                             label = "Overlays Drawn",
@@ -559,12 +604,35 @@ fun StatusScreen(
                         )
                     }
 
-                    if (diag.activePackage.isNotBlank()) {
-                        Text(
-                            text = "Last inspected app: ${diag.activePackage}",
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    // Direct Shortcut Buttons for Sideloaded Accessibility Setup
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onOpenAppInfoSettings,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("open_restricted_settings_button")
+                        ) {
+                            Text(
+                                text = "App Info (Restricted Settings)",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                        if (!uiState.isAccessibilityShieldActive) {
+                            Button(
+                                onClick = onOpenAccessibilitySettings,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("health_open_accessibility_button")
+                            ) {
+                                Text(
+                                    text = "Accessibility",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
                     }
 
                     val lastErr = diag.lastErrorMessage
@@ -582,7 +650,7 @@ fun StatusScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Warning,
-                                    contentDescription = "Capture or ML Kit Error",
+                                    contentDescription = "Overlay Error",
                                     tint = MaterialTheme.colorScheme.error,
                                     modifier = Modifier.size(18.dp)
                                 )
@@ -606,13 +674,13 @@ fun StatusScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.CheckCircle,
-                                    contentDescription = "No Errors",
+                                    contentDescription = "Healthy",
                                     tint = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "No capture or ML Kit errors recorded",
+                                    text = "Overlay engine healthy — zero capture overhead",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -635,8 +703,9 @@ fun StatusScreen(
         // System-Wide Accessibility Shield (Regular Apps: Chrome, Native WhatsApp, etc.)
         item {
             val a11ySubtitle = buildString {
-                append("${uiState.settings.visualFilterMode.label} • ${uiState.settings.visionStrictness.label}")
-                append(" • Chrome, native WhatsApp Muse/Channels & regular apps • Zero screen-share timer")
+                append(if (uiState.settings.nativeHideAllImagesEnabled) "Hide All Images (Fast)" else "Text & WhatsApp Only")
+                append(" • ${uiState.settings.appFilterPolicyMode.shortLabel} mode")
+                append(" • Chrome, WhatsApp Muse/Channels & regular apps • Zero lag")
                 if (uiState.isAccessibilityShieldActive && uiState.activeVisualCoverCount > 0) {
                     append(" • ${uiState.activeVisualCoverCount} active cover(s)")
                 }

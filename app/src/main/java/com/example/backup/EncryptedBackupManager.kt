@@ -104,6 +104,7 @@ class EncryptedBackupManager(
                 put("lockNewAppsUntilApproved", settings.lockNewAppsUntilApproved)
                 put("lockToSafeBrowser", settings.lockToSafeBrowser)
                 put("appFilterPolicyMode", settings.appFilterPolicyMode.name)
+                put("nativeHideAllImagesEnabled", settings.nativeHideAllImagesEnabled)
                 put("imageFilterEngineMode", settings.imageFilterEngineMode.name)
                 put("visualFilterMode", settings.visualFilterMode.name)
                 put("visionStrictness", settings.visionStrictness.name)
@@ -280,6 +281,9 @@ class EncryptedBackupManager(
                 )
                 runCatching { AppFilterPolicyMode.valueOf(s.optString("appFilterPolicyMode")) }
                     .getOrNull()?.let { securityManager.setAppFilterPolicyMode(it) }
+                securityManager.setNativeHideAllImagesEnabled(
+                    s.optBoolean("nativeHideAllImagesEnabled", true)
+                )
                 runCatching { ImageFilterEngineMode.valueOf(s.optString("imageFilterEngineMode")) }
                     .getOrNull()?.let { securityManager.setImageFilterEngineMode(it) }
                 runCatching { VisualFilterMode.valueOf(s.optString("visualFilterMode")) }

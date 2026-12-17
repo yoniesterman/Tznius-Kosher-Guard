@@ -1,0 +1,5 @@
+v2.2.5 (Build 21):
+- Zero-lag Native App Shield: Hide All Images is now the instant, lockstep baseline for third-party Android apps (zero screenshot capture, zero ML lag on scroll)
+- Dual Global App Policy Mode: Choose Allowlist (Filter All Except Whitelisted) or Blocklist (Allow All Except Blacklisted) with one-tap Hidden/Allowed app toggles
+- Expanded Auto-Exemptions: Automatically exempts Tznius Guard, Dialer, Contacts, System UI, active IME keyboards, and Home Launchers
+- Live Health & Diagnostics: Status screen shows Active Policy Mode, Filtered vs Whitelisted counts, Foreground App status, and a direct App Info Restricted Settings shortcut

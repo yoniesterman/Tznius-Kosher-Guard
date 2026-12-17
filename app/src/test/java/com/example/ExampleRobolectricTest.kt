@@ -1359,8 +1359,9 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `launcher packages and small 96dp icons are excluded and overlay snaps masks cleanly to fresh scroll bounds`() {
+    fun `launcher packages and small 72dp icons or toolbar buttons are excluded and overlay snaps cleanly`() {
         val settings = com.example.security.GuardSettingsSnapshot()
+        assertTrue("Native Hide All Images must default to true", settings.nativeHideAllImagesEnabled)
 
         // 1. Default home screen launcher must produce empty TreePolicyResult (no photo covers or fallback viewport)
         val launcherNodes = listOf(
@@ -1385,14 +1386,21 @@ class ExampleRobolectricTest {
         assertTrue(launcherResult.candidatePhotoBounds.isEmpty())
         assertFalse(launcherResult.hasInspectableMediaOrViewport)
 
-        // 2. Small app icons / avatars under 96dp (<288px at density=3) must be excluded while real photos (>=96dp) pass
+        // 2. Small UI icons (< 72dp = 216px at density=3) & toolbar/action icons must be excluded while >= 72dp photos pass
         val mixedAppNodes = listOf(
             com.example.accessibility.AccessibilityNodeSnapshot(
                 className = "android.widget.ImageView",
                 viewIdResourceName = "com.news.app:id/small_icon",
                 text = "",
                 contentDescription = "Icon",
-                boundsInScreen = android.graphics.Rect(20, 200, 280, 460) // 260x260px (~86.6dp < 96dp)
+                boundsInScreen = android.graphics.Rect(20, 200, 200, 380) // 180x180px = 60dp (< 72dp)
+            ),
+            com.example.accessibility.AccessibilityNodeSnapshot(
+                className = "android.widget.ImageButton",
+                viewIdResourceName = "com.news.app:id/toolbar_menu_btn",
+                text = "",
+                contentDescription = "Menu",
+                boundsInScreen = android.graphics.Rect(920, 60, 1060, 200) // toolbar action icon
             ),
             com.example.accessibility.AccessibilityNodeSnapshot(
                 className = "android.widget.ImageView",
@@ -1411,7 +1419,7 @@ class ExampleRobolectricTest {
             settings = settings,
             isAdminUnlocked = false
         )
-        assertEquals("Only >=96dp ImageView should be treated as a candidate photo", 1, newsResult.candidatePhotoBounds.size)
+        assertEquals("Only >=72dp non-toolbar ImageView should be treated as a candidate photo", 1, newsResult.candidatePhotoBounds.size)
         assertEquals(android.graphics.Rect(40, 500, 840, 1100), newsResult.candidatePhotoBounds.first())
 
         // 3. AccessibilityOverlayView.snapPhotoMasksToBounds locks both full-photo and skin-strip masks onto scrolled bounds
@@ -1442,9 +1450,10 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `dual allowlist and blocklist policy resolution auto-exempts dialers, launchers, keyboards, and systemui`() {
+    fun `dual allowlist and blocklist policy resolution auto-exempts dialers, contacts, launchers, keyboards, and systemui`() {
         val ownPkg = "com.scriptedgenius.tzniusguard"
         val launchers = setOf("com.google.android.apps.nexuslauncher")
+        val dynamicImes = setOf("com.custom.ime.latin")
 
         // 1. Auto-exempted system/essential packages always resolve to TRUSTED_BYPASS regardless of policy mode
         listOf(
@@ -1453,7 +1462,10 @@ class ExampleRobolectricTest {
             "com.android.systemui",
             "com.google.android.dialer",
             "com.android.phone",
-            "com.google.android.inputmethod.latin"
+            "com.google.android.contacts",
+            "com.android.contacts",
+            "com.google.android.inputmethod.latin",
+            "com.custom.ime.latin"
         ).forEach { pkg ->
             assertEquals(
                 "Auto-exempt $pkg in Allowlist mode",
@@ -1463,7 +1475,8 @@ class ExampleRobolectricTest {
                     explicitPolicyMode = com.example.data.model.AppPolicyMode.FILTERED,
                     appFilterPolicyMode = com.example.data.model.AppFilterPolicyMode.ALLOWLIST_DEFAULT_FILTER,
                     ownPackage = ownPkg,
-                    launcherPackages = launchers
+                    launcherPackages = launchers,
+                    dynamicImePackages = dynamicImes
                 )
             )
             assertEquals(
@@ -1474,7 +1487,8 @@ class ExampleRobolectricTest {
                     explicitPolicyMode = com.example.data.model.AppPolicyMode.FILTERED,
                     appFilterPolicyMode = com.example.data.model.AppFilterPolicyMode.BLOCKLIST_DEFAULT_ALLOW,
                     ownPackage = ownPkg,
-                    launcherPackages = launchers
+                    launcherPackages = launchers,
+                    dynamicImePackages = dynamicImes
                 )
             )
         }

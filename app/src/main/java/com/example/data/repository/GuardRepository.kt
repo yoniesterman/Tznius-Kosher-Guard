@@ -109,6 +109,7 @@ class GuardRepository(
         val savedPolicies = database.appPolicyDao().getAllSnapshot().associateBy { it.packageName }
         val settings = securityManager.getSettingsSnapshot()
         val launcherPkgs = resolveLauncherPackageNames()
+        val imePkgs = AccessibilityTreePolicyEngine.resolveActiveImePackages(context)
 
         resolved
             .map { it.activityInfo.packageName }
@@ -118,7 +119,8 @@ class GuardRepository(
                     packageName = pkg,
                     ownPackage = context.packageName,
                     launcherPackages = launcherPkgs,
-                    includeSettings = false // Keep Settings visible only if user explicitly wants to inspect/lock it
+                    includeSettings = false,
+                    dynamicImePackages = imePkgs
                 )
             }
             .mapNotNull { pkg ->
@@ -133,7 +135,8 @@ class GuardRepository(
                     explicitPolicyMode = explicitMode,
                     appFilterPolicyMode = settings.appFilterPolicyMode,
                     ownPackage = context.packageName,
-                    launcherPackages = launcherPkgs
+                    launcherPackages = launcherPkgs,
+                    dynamicImePackages = imePkgs
                 )
                 val engineOverride = existing?.imageEngineOverride?.let { raw ->
                     runCatching { ImageFilterEngineMode.valueOf(raw) }.getOrNull()

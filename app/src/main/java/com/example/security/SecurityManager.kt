@@ -51,6 +51,7 @@ data class GuardSettingsSnapshot(
     val failedPinAttempts: Int = 0,
     val pinLockoutUntilMillis: Long = 0L,
     val appFilterPolicyMode: AppFilterPolicyMode = AppFilterPolicyMode.ALLOWLIST_DEFAULT_FILTER,
+    val nativeHideAllImagesEnabled: Boolean = true,
     val imageFilterEngineMode: ImageFilterEngineMode = ImageFilterEngineMode.HIDE_PEOPLE_ONLY,
     val visualFilterMode: VisualFilterMode = VisualFilterMode.REMOVE_QUESTIONABLE_PHOTOS,
     val visionStrictness: VisionStrictness = VisionStrictness.STANDARD,
@@ -112,6 +113,7 @@ class SecurityManager(context: Context) {
             appFilterPolicyMode = prefs[KEY_APP_FILTER_POLICY_MODE]
                 ?.let { runCatching { AppFilterPolicyMode.valueOf(it) }.getOrNull() }
                 ?: AppFilterPolicyMode.ALLOWLIST_DEFAULT_FILTER,
+            nativeHideAllImagesEnabled = prefs[KEY_NATIVE_HIDE_ALL_IMAGES] ?: true,
             imageFilterEngineMode = prefs[KEY_IMAGE_FILTER_ENGINE_MODE]
                 ?.let { runCatching { ImageFilterEngineMode.valueOf(it) }.getOrNull() }
                 ?: ImageFilterEngineMode.HIDE_PEOPLE_ONLY,
@@ -296,6 +298,10 @@ class SecurityManager(context: Context) {
         dataStore.edit { it[KEY_APP_FILTER_POLICY_MODE] = mode.name }
     }
 
+    suspend fun setNativeHideAllImagesEnabled(enabled: Boolean) {
+        dataStore.edit { it[KEY_NATIVE_HIDE_ALL_IMAGES] = enabled }
+    }
+
     suspend fun setImageFilterEngineMode(mode: ImageFilterEngineMode) {
         dataStore.edit { it[KEY_IMAGE_FILTER_ENGINE_MODE] = mode.name }
     }
@@ -425,6 +431,7 @@ class SecurityManager(context: Context) {
         private val KEY_FAILED_PIN_ATTEMPTS = intPreferencesKey("failed_pin_attempts")
         private val KEY_PIN_LOCKOUT_UNTIL = longPreferencesKey("pin_lockout_until_millis")
         private val KEY_APP_FILTER_POLICY_MODE = stringPreferencesKey("app_filter_policy_mode")
+        private val KEY_NATIVE_HIDE_ALL_IMAGES = booleanPreferencesKey("native_hide_all_images_enabled")
         private val KEY_IMAGE_FILTER_ENGINE_MODE = stringPreferencesKey("image_filter_engine_mode")
         private val KEY_VISUAL_FILTER_MODE = stringPreferencesKey("visual_filter_mode")
         private val KEY_VISION_STRICTNESS = stringPreferencesKey("vision_strictness")

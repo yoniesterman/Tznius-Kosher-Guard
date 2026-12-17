@@ -143,10 +143,13 @@ class TzniusVpnService : VpnService() {
         val policies = app.database.appPolicyDao().getAllSnapshot()
         val policyMap = policies.associateBy { it.packageName }
         val launcherPkgs = app.repository.resolveLauncherPackageNames()
+        val imePkgs = AccessibilityTreePolicyEngine.resolveActiveImePackages(this)
 
         val bypassedPackages = buildSet {
             add(packageName)
             addAll(AccessibilityTreePolicyEngine.DIALER_PACKAGES)
+            addAll(AccessibilityTreePolicyEngine.CONTACTS_PACKAGES)
+            addAll(imePkgs)
             addAll(AccessibilityTreePolicyEngine.SETTINGS_PACKAGES.filter {
                 policyMap[it]?.policyMode != AppPolicyMode.BLOCKED.name
             })

@@ -92,6 +92,7 @@ fun SettingsScreen(
     onUnlock: (String, (Boolean, String?) -> Unit) -> Unit,
     onRelockNow: () -> Unit,
     onChangePassword: (String, String, (Boolean) -> Unit) -> Unit,
+    onSetNativeHideAllImagesEnabled: (Boolean) -> Unit,
     onSetImageFilterEngineMode: (ImageFilterEngineMode) -> Unit,
     onSetVisualFilterMode: (VisualFilterMode) -> Unit,
     onSetVisionStrictness: (VisionStrictness) -> Unit,
@@ -379,20 +380,70 @@ fun SettingsScreen(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             imageVector = Icons.Filled.Visibility,
-                            contentDescription = "Vision Engine",
+                            contentDescription = "Visual Protection",
                             tint = MaterialTheme.colorScheme.primary
                         )
                         Spacer(modifier = Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("System-Wide ML Kit Photo Shield", style = MaterialTheme.typography.titleMedium)
+                            Text("System-Wide Image & Content Shield", style = MaterialTheme.typography.titleMedium)
                             Text(
                                 text = if (uiState.isAccessibilityShieldActive) {
-                                    "Accessibility Shield ACTIVE • Protects Chrome, native WhatsApp & regular apps + Safe Browser • Zero screen-share timer"
+                                    "Accessibility Shield ACTIVE • Zero-lag Hide All Images on third-party apps + ML Kit inside Safe Browser"
                                 } else {
-                                    "Bundled ML Kit Person & Face AI • Enable Accessibility Shield to protect Chrome, native WhatsApp & regular apps"
+                                    "Enable Accessibility Shield to cover photos in Chrome, WhatsApp, and regular apps"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    // Default Native App Shield: Hide All Images (Fast & Reliable)
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (uiState.settings.nativeHideAllImagesEnabled) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                        },
+                        border = BorderStroke(
+                            width = if (uiState.settings.nativeHideAllImagesEnabled) 1.5.dp else 1.dp,
+                            color = if (uiState.settings.nativeHideAllImagesEnabled) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.outlineVariant
+                            }
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.HideImage,
+                                contentDescription = "Hide All Images",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Hide All Images (Fast & Reliable)",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = "Default native-app shield — covers photo cards, ImageViews & WebView images (>= 72dp) in real time with zero screenshots or scroll lag. Protected by Admin PIN.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Switch(
+                                checked = uiState.settings.nativeHideAllImagesEnabled,
+                                onCheckedChange = onSetNativeHideAllImagesEnabled,
+                                modifier = Modifier.testTag("native_hide_all_images_switch")
                             )
                         }
                     }
@@ -412,7 +463,13 @@ fun SettingsScreen(
                         )
                     }
 
-                    Text("Image Filtering Engine", style = MaterialTheme.typography.titleSmall)
+                    HorizontalDivider()
+                    Text("Tznius Safe Browser (Optional ML Kit Pre-Render)", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = "Applies inside Tznius Safe Browser only — regular Android apps always use instant Hide All Images above.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         ImageFilterEngineMode.entries.forEach { engine ->
                             val selected = uiState.settings.imageFilterEngineMode == engine
@@ -530,7 +587,7 @@ fun SettingsScreen(
                         }
                     }
 
-                    Text("Questionable Image Handling", style = MaterialTheme.typography.titleSmall)
+                    Text("Safe Browser Photo Handling", style = MaterialTheme.typography.titleSmall)
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         VisualFilterMode.entries.forEach { mode ->
                             val selected = uiState.settings.visualFilterMode == mode

@@ -1,8 +1,11 @@
 package com.example.accessibility
 
+import android.content.Context
 import android.graphics.Color
 import android.graphics.Rect
+import android.provider.Settings
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.InputMethodManager
 import com.example.data.model.AppFilterPolicyMode
 import com.example.data.model.AppPolicyMode
 import com.example.data.model.ImageFilterEngineMode
@@ -83,6 +86,13 @@ object AccessibilityTreePolicyEngine {
         "com.samsung.android.incallui"
     )
 
+    val CONTACTS_PACKAGES = setOf(
+        "com.google.android.contacts",
+        "com.android.contacts",
+        "com.samsung.android.app.contacts",
+        "com.samsung.android.contacts"
+    )
+
     val BROWSER_PACKAGES = setOf(
         "com.android.chrome",
         "com.chrome.beta",
@@ -118,7 +128,7 @@ object AccessibilityTreePolicyEngine {
 
     fun extractSnapshots(
         root: AccessibilityNodeInfo?,
-        maxNodes: Int = 650,
+        maxNodes: Int = 900,
         excludedPackages: Set<String> = emptySet()
     ): List<AccessibilityNodeSnapshot> {
         if (root == null) return emptyList()
@@ -168,7 +178,8 @@ object AccessibilityTreePolicyEngine {
         density: Float,
         settings: GuardSettingsSnapshot,
         isAdminUnlocked: Boolean,
-        launcherPackages: Set<String> = emptySet()
+        launcherPackages: Set<String> = emptySet(),
+        dynamicImePackages: Set<String> = emptySet()
     ): TreePolicyResult {
         if (nodes.isEmpty() || screenWidth <= 0 || screenHeight <= 0) {
             return TreePolicyResult()
@@ -186,8 +197,12 @@ object AccessibilityTreePolicyEngine {
             }
         }
 
-        // 1b. Never filter or inject photo/UI overlays over dialer or IME packages
-        if (isDialerPackage(packageName) || isKeyboardImePackage(packageName) || packageName == "com.android.systemui") {
+        // 1b. Never filter or inject photo/UI overlays over dialer, Contacts, SystemUI, or IME packages
+        if (isDialerPackage(packageName) ||
+            isContactsPackage(packageName) ||
+            isKeyboardImePackage(packageName, dynamicImePackages) ||
+            packageName == "com.android.systemui"
+        ) {
             return TreePolicyResult()
         }
 
@@ -212,8 +227,9 @@ object AccessibilityTreePolicyEngine {
             museMasks = waEval.museButtonMasks.size
         }
 
-        // Ignore small icon-sized ImageViews (< 96.dp on either edge) so app icons & UI icons are never hidden
-        val minPhotoPx = (96f * density).toInt().coerceAtLeast(96)
+        // Exclude small UI icons & buttons (< 72.dp wide or < 72.dp tall) plus action bar / toolbar icons,
+        // while covering photo cards, ImageViews, media containers, and WebView image regions (>= 72.dp).
+        val minPhotoPx = (72f * density).toInt().coerceAtLeast(72)
         val topStatusExcludePx = (28f * density).toInt()
         val bottomNavExcludePx = screenHeight - (36f * density).toInt()
 
@@ -251,6 +267,11 @@ object AccessibilityTreePolicyEngine {
             }
 
             // 4. Identify WebView / Browser content viewport
+            val insideWebView = webViewBounds != null &&
+                r.left >= webViewBounds.left - 8 &&
+                r.right <= webViewBounds.right + 8 &&
+                r.top >= webViewBounds.top - 8 &&
+                r.bottom <= webViewBounds.bottom + 8
             if (node.className.contains("WebView", ignoreCase = true) ||
                 node.viewIdResourceName.contains("compositor_view", ignoreCase = true)
             ) {
@@ -266,10 +287,13 @@ object AccessibilityTreePolicyEngine {
                 }
             }
 
-            // 5. Collect explicit native ImageView, Chrome HTML <img>, and modern third-party media cards
+            // 5. Collect explicit native ImageView, Chrome/WebView HTML <img>, and media cards (>= 72.dp)
             val lowerClass = node.className.lowercase()
             val lowerId = node.viewIdResourceName.lowercase()
             val lowerDesc = node.contentDescription.lowercase()
+            val isTextWidget = lowerClass.contains("textview") || lowerClass.contains("edittext")
+            if (isTextWidget) continue
+
             val isExplicitImageWidget = node.className.endsWith("ImageView") ||
                 node.className.endsWith(".Image") ||
                 node.className == "android.widget.Image" ||
@@ -293,15 +317,19 @@ object AccessibilityTreePolicyEngine {
                 lowerId.contains("story_") ||
                 lowerId.contains("reel_")
 
+            val isWebViewImageRegion = (isBrowser || insideWebView) &&
+                !lowerClass.contains("webview") &&
+                node.text.isBlank() &&
+                (isExplicitImageWidget || lowerDesc.isNotBlank() || lowerId.contains("img"))
+
             val isNonTextMediaDesc = node.text.isBlank() &&
-                !lowerClass.contains("textview") &&
-                !lowerClass.contains("edittext") &&
                 !lowerClass.contains("button") &&
                 (lowerDesc.contains("photo") ||
                     lowerDesc.contains("image") ||
                     lowerDesc.contains("picture") ||
                     lowerDesc.contains("video") ||
-                    lowerDesc.contains("gif"))
+                    lowerDesc.contains("gif") ||
+                    isWebViewImageRegion)
 
             val isImageClass = isExplicitImageWidget || isMediaCardById || isNonTextMediaDesc
 
@@ -313,15 +341,22 @@ object AccessibilityTreePolicyEngine {
                     lowerId.contains("wallpaper") ||
                     lowerId.contains("scrim") ||
                     lowerId.contains("decor")
+                val isActionOrNavIcon = lowerId.contains("toolbar") ||
+                    lowerId.contains("action_bar") ||
+                    lowerId.contains("menu_") ||
+                    lowerId.contains("nav_") ||
+                    lowerId.contains("tab_") ||
+                    lowerId.contains("bottom_navigation") ||
+                    (lowerClass.endsWith("imagebutton") && min(w, h) < (88f * density)) ||
+                    (r.top < (screenHeight * 0.11f) && h < (88f * density))
                 val isFullScreenGenericBackdrop = !isExplicitImageWidget &&
                     w >= screenWidth * 0.94f && h >= screenHeight * 0.88f
-                val isSmallToolbarIcon = r.top < (screenHeight * 0.11f) && h < (72f * density)
                 if (w >= minPhotoPx &&
                     h >= minPhotoPx &&
                     aspect <= 4.5f &&
                     !isBackdropResource &&
-                    !isFullScreenGenericBackdrop &&
-                    !isSmallToolbarIcon
+                    !isActionOrNavIcon &&
+                    !isFullScreenGenericBackdrop
                 ) {
                     val clamped = Rect(
                         r.left.coerceAtLeast(0),
@@ -402,7 +437,16 @@ object AccessibilityTreePolicyEngine {
         return lower.endsWith(".dialer") || lower.contains(".incallui")
     }
 
-    fun isKeyboardImePackage(packageName: String): Boolean {
+    fun isContactsPackage(packageName: String): Boolean {
+        if (packageName.isBlank()) return false
+        if (packageName in CONTACTS_PACKAGES) return true
+        val lower = packageName.lowercase()
+        return lower == "com.android.contacts" || lower.endsWith(".contacts")
+    }
+
+    fun isKeyboardImePackage(packageName: String, dynamicImePackages: Set<String> = emptySet()): Boolean {
+        if (packageName.isBlank()) return false
+        if (packageName in dynamicImePackages) return true
         val lower = packageName.lowercase()
         return lower.contains("inputmethod") ||
             lower.contains("honeyboard") ||
@@ -411,19 +455,40 @@ object AccessibilityTreePolicyEngine {
             lower.contains("keyboard")
     }
 
+    fun resolveActiveImePackages(context: Context): Set<String> {
+        val pkgs = mutableSetOf<String>()
+        runCatching {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.enabledInputMethodList?.forEach { info ->
+                info.packageName?.takeIf { it.isNotBlank() }?.let { pkgs.add(it) }
+            }
+        }
+        runCatching {
+            val defaultIme = Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.DEFAULT_INPUT_METHOD
+            )
+            val pkg = defaultIme?.substringBefore('/')?.trim()
+            if (!pkg.isNullOrBlank()) pkgs.add(pkg)
+        }
+        return pkgs
+    }
+
     fun isAutoExemptPackage(
         packageName: String,
         ownPackage: String,
         launcherPackages: Set<String> = emptySet(),
-        includeSettings: Boolean = true
+        includeSettings: Boolean = true,
+        dynamicImePackages: Set<String> = emptySet()
     ): Boolean {
         if (packageName.isBlank()) return true
         if (packageName == ownPackage) return true
         if (packageName == "com.android.systemui") return true
         if (isLauncherPackage(packageName, launcherPackages)) return true
         if (isDialerPackage(packageName)) return true
+        if (isContactsPackage(packageName)) return true
         if (includeSettings && packageName in SETTINGS_PACKAGES) return true
-        if (isKeyboardImePackage(packageName)) return true
+        if (isKeyboardImePackage(packageName, dynamicImePackages)) return true
         return false
     }
 
@@ -432,7 +497,8 @@ object AccessibilityTreePolicyEngine {
         explicitPolicyMode: AppPolicyMode?,
         appFilterPolicyMode: AppFilterPolicyMode,
         ownPackage: String,
-        launcherPackages: Set<String> = emptySet()
+        launcherPackages: Set<String> = emptySet(),
+        dynamicImePackages: Set<String> = emptySet()
     ): AppPolicyMode {
         if (packageName in SETTINGS_PACKAGES) {
             return if (explicitPolicyMode == AppPolicyMode.BLOCKED) {
@@ -441,7 +507,14 @@ object AccessibilityTreePolicyEngine {
                 AppPolicyMode.TRUSTED_BYPASS
             }
         }
-        if (isAutoExemptPackage(packageName, ownPackage, launcherPackages, includeSettings = false)) {
+        if (isAutoExemptPackage(
+                packageName = packageName,
+                ownPackage = ownPackage,
+                launcherPackages = launcherPackages,
+                includeSettings = false,
+                dynamicImePackages = dynamicImePackages
+            )
+        ) {
             return AppPolicyMode.TRUSTED_BYPASS
         }
         return when (appFilterPolicyMode) {

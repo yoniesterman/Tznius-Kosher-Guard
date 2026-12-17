@@ -457,11 +457,22 @@ class GuardViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setNativeHideAllImagesEnabled(enabled: Boolean) {
+        recordUserActivity()
+        viewModelScope.launch {
+            security.setNativeHideAllImagesEnabled(enabled)
+            postBanner(
+                if (enabled) "Native App Shield: Hide All Images (Fast & Reliable) active"
+                else "Native App photo hiding paused (Text & WhatsApp guards remain active)"
+            )
+        }
+    }
+
     fun setImageFilterEngineMode(mode: ImageFilterEngineMode) {
         recordUserActivity()
         viewModelScope.launch {
             security.setImageFilterEngineMode(mode)
-            postBanner("Image Filtering Engine: ${mode.label}")
+            postBanner("Safe Browser Image Engine: ${mode.label}")
         }
     }
 

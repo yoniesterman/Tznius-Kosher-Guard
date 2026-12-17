@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -266,6 +267,20 @@ private fun TzniusGuardRoot(
         }
     }
 
+    fun openAppInfoSettings() {
+        runCatching {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", context.packageName, null)
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            viewModel.showInfoBanner("Open Android Settings → Apps → Tznius Guard → Allow restricted settings")
+        }
+    }
+
     // First-run password setup wizard
     if (!uiState.isLoading && !uiState.settings.isPasswordConfigured) {
         FirstRunPasswordWizard(
@@ -486,6 +501,7 @@ private fun TzniusGuardRoot(
                                     isBrowserOpen = true
                                 },
                                 onOpenAccessibilitySettings = { openAccessibilitySettings() },
+                                onOpenAppInfoSettings = { openAppInfoSettings() },
                                 onRequestDeviceAdmin = {
                                     deviceAdminLauncher.launch(
                                         GuardDeviceAdminReceiver.createActivateAdminIntent(context)
@@ -519,9 +535,6 @@ private fun TzniusGuardRoot(
                                 onUnlock = { pin, cb -> viewModel.unlockWithPassword(pin, cb) },
                                 onSetAppFilterPolicyMode = { viewModel.setAppFilterPolicyMode(it) },
                                 onSetAppPolicy = { app, mode -> viewModel.setAppPolicy(app, mode) },
-                                onSetAppImageEngineOverride = { app, engine ->
-                                    viewModel.setAppImageEngineOverride(app, engine)
-                                },
                                 onToggleLockNewApps = { viewModel.setLockNewAppsUntilApproved(it) },
                                 onUpdateWhatsAppSubToggles = { ch, st, metaAi, ph ->
                                     viewModel.updateWhatsAppSubToggles(ch, st, metaAi, ph)
@@ -546,6 +559,7 @@ private fun TzniusGuardRoot(
                                 onUnlock = { pin, cb -> viewModel.unlockWithPassword(pin, cb) },
                                 onRelockNow = { viewModel.relockImmediately() },
                                 onChangePassword = { curr, next, cb -> viewModel.changePassword(curr, next, cb) },
+                                onSetNativeHideAllImagesEnabled = { viewModel.setNativeHideAllImagesEnabled(it) },
                                 onSetImageFilterEngineMode = { viewModel.setImageFilterEngineMode(it) },
                                 onSetVisualFilterMode = { viewModel.setVisualFilterMode(it) },
                                 onSetVisionStrictness = { viewModel.setVisionStrictness(it) },
