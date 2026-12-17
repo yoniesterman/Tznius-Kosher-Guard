@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -9,21 +10,28 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.FilterAlt
 import androidx.compose.material.icons.filled.NewReleases
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -41,7 +49,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.model.AppFilterPolicyMode
 import com.example.data.model.AppPolicyMode
+import com.example.data.model.ImageFilterEngineMode
 import com.example.data.model.InstalledAppInfo
 import com.example.ui.GuardUiState
 import com.example.ui.components.AdminLockGateCard
@@ -51,7 +61,9 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 fun AppsScreen(
     uiState: GuardUiState,
     onUnlock: (String, (Boolean, String?) -> Unit) -> Unit,
+    onSetAppFilterPolicyMode: (AppFilterPolicyMode) -> Unit,
     onSetAppPolicy: (InstalledAppInfo, AppPolicyMode) -> Unit,
+    onSetAppImageEngineOverride: (InstalledAppInfo, ImageFilterEngineMode?) -> Unit,
     onToggleLockNewApps: (Boolean) -> Unit,
     onUpdateWhatsAppSubToggles: (Boolean, Boolean, Boolean, Boolean) -> Unit,
     onSetHideWhatsAppNewsOnScreen: (Boolean) -> Unit,
@@ -96,11 +108,80 @@ fun AppsScreen(
         }
     }
 
+    val globalPolicyMode = uiState.settings.appFilterPolicyMode
+    val globalEngine = uiState.settings.imageFilterEngineMode
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Global Allowlist / Blocklist App Policy Card
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Filled.FilterAlt,
+                            contentDescription = "Global App Policy Mode",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Global App Filtering Policy",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                text = globalPolicyMode.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        val policyModes = listOf(
+                            AppFilterPolicyMode.ALLOWLIST_DEFAULT_FILTER,
+                            AppFilterPolicyMode.BLOCKLIST_DEFAULT_ALLOW
+                        )
+                        policyModes.forEachIndexed { index, mode ->
+                            SegmentedButton(
+                                selected = globalPolicyMode == mode,
+                                onClick = { onSetAppFilterPolicyMode(mode) },
+                                shape = SegmentedButtonDefaults.itemShape(index = index, count = policyModes.size),
+                                modifier = Modifier.testTag("global_policy_${mode.name.lowercase()}")
+                            ) {
+                                Text(
+                                    text = if (mode == AppFilterPolicyMode.ALLOWLIST_DEFAULT_FILTER) {
+                                        "Filter All Except Whitelisted"
+                                    } else {
+                                        "Allow All Except Blacklisted"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "Phone Dialer, Home Launcher, System UI, Settings & Keyboards are automatically exempted.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
         // New-App Guard Card
         item {
             Card(
@@ -271,10 +352,11 @@ fun AppsScreen(
                 }
                 items(AppPolicyMode.entries) { mode ->
                     val count = uiState.installedApps.count { it.policyMode == mode }
+                    val chipLabel = policyModeDisplayLabel(mode, globalPolicyMode)
                     FilterChip(
                         selected = selectedFilter == mode,
                         onClick = { selectedFilter = mode },
-                        label = { Text("${mode.label} ($count)") }
+                        label = { Text("$chipLabel ($count)") }
                     )
                 }
             }
@@ -299,7 +381,10 @@ fun AppsScreen(
             items(filteredApps, key = { it.packageName }) { appInfo ->
                 AppPolicyRowCard(
                     appInfo = appInfo,
-                    onSelectMode = { onSetAppPolicy(appInfo, it) }
+                    globalPolicyMode = globalPolicyMode,
+                    globalEngine = globalEngine,
+                    onSelectMode = { onSetAppPolicy(appInfo, it) },
+                    onSelectEngineOverride = { onSetAppImageEngineOverride(appInfo, it) }
                 )
             }
         }
@@ -331,11 +416,25 @@ private fun SubToggleRow(
     }
 }
 
+private fun policyModeDisplayLabel(
+    mode: AppPolicyMode,
+    globalPolicyMode: AppFilterPolicyMode
+): String = when (mode) {
+    AppPolicyMode.FILTERED -> if (globalPolicyMode == AppFilterPolicyMode.BLOCKLIST_DEFAULT_ALLOW) "Blacklisted" else "Filtered"
+    AppPolicyMode.TRUSTED_BYPASS -> if (globalPolicyMode == AppFilterPolicyMode.BLOCKLIST_DEFAULT_ALLOW) "Allowed" else "Whitelisted"
+    AppPolicyMode.BLOCKED -> "Blocked"
+}
+
 @Composable
 private fun AppPolicyRowCard(
     appInfo: InstalledAppInfo,
-    onSelectMode: (AppPolicyMode) -> Unit
+    globalPolicyMode: AppFilterPolicyMode,
+    globalEngine: ImageFilterEngineMode,
+    onSelectMode: (AppPolicyMode) -> Unit,
+    onSelectEngineOverride: (ImageFilterEngineMode?) -> Unit
 ) {
+    var engineMenuExpanded by remember { mutableStateOf(false) }
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
@@ -371,14 +470,71 @@ private fun AppPolicyRowCard(
                         modifier = Modifier.testTag("app_policy_${appInfo.packageName}_${mode.name.lowercase()}")
                     ) {
                         Text(
-                            text = when (mode) {
-                                AppPolicyMode.FILTERED -> "Filtered"
-                                AppPolicyMode.TRUSTED_BYPASS -> "Trusted"
-                                AppPolicyMode.BLOCKED -> "Blocked"
-                            },
+                            text = policyModeDisplayLabel(mode, globalPolicyMode),
                             style = MaterialTheme.typography.labelMedium,
                             maxLines = 1
                         )
+                    }
+                }
+            }
+
+            if (appInfo.policyMode == AppPolicyMode.FILTERED) {
+                val activeOverride = appInfo.imageEngineOverride
+                val buttonText = if (activeOverride == null) {
+                    "Image Engine: Default (${globalEngine.shortLabel})"
+                } else {
+                    "Image Engine: ${activeOverride.label}"
+                }
+
+                Box {
+                    OutlinedButton(
+                        onClick = { engineMenuExpanded = true },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp)
+                            .testTag("app_engine_dropdown_${appInfo.packageName}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Tune,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = buttonText,
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            imageVector = Icons.Filled.ArrowDropDown,
+                            contentDescription = "Choose per-app image filtering engine",
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    DropdownMenu(
+                        expanded = engineMenuExpanded,
+                        onDismissRequest = { engineMenuExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Global Default (${globalEngine.shortLabel})") },
+                            onClick = {
+                                engineMenuExpanded = false
+                                onSelectEngineOverride(null)
+                            }
+                        )
+                        ImageFilterEngineMode.entries.forEach { engine ->
+                            DropdownMenuItem(
+                                text = { Text(engine.label) },
+                                onClick = {
+                                    engineMenuExpanded = false
+                                    onSelectEngineOverride(engine)
+                                }
+                            )
+                        }
                     }
                 }
             }

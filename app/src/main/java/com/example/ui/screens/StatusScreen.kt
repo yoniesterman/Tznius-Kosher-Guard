@@ -55,6 +55,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.model.ActivityEventType
+import com.example.data.model.AppFilterPolicyMode
+import com.example.data.model.AppPolicyMode
 import com.example.ui.GuardUiState
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberOnContainer
@@ -227,6 +229,89 @@ fun StatusScreen(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // 1b. Active App Policy & Image Filter Engine Summary
+        item {
+            val policyMode = uiState.settings.appFilterPolicyMode
+            val engineMode = uiState.settings.imageFilterEngineMode
+            val filteredCount = uiState.installedApps.count { it.policyMode == AppPolicyMode.FILTERED }
+            val whitelistedCount = uiState.installedApps.count { it.policyMode == AppPolicyMode.TRUSTED_BYPASS }
+            val blockedCount = uiState.installedApps.count { it.policyMode == AppPolicyMode.BLOCKED }
+            val overrideCount = uiState.installedApps.count { it.imageEngineOverride != null }
+
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("status_policy_engine_card"),
+                shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "App Policy & Image Engine",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.secondaryContainer
+                        ) {
+                            Text(
+                                text = "${policyMode.shortLabel} • ${engineMode.shortLabel}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Policy: ${policyMode.label}\nEngine: ${engineMode.label}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        TelemetryStatPill(
+                            label = if (policyMode == AppFilterPolicyMode.BLOCKLIST_DEFAULT_ALLOW) "Blacklisted" else "Filtered Apps",
+                            value = filteredCount.toString(),
+                            accent = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TelemetryStatPill(
+                            label = if (policyMode == AppFilterPolicyMode.BLOCKLIST_DEFAULT_ALLOW) "Allowed" else "Whitelisted",
+                            value = whitelistedCount.toString(),
+                            accent = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TelemetryStatPill(
+                            label = "Blocked",
+                            value = blockedCount.toString(),
+                            accent = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    if (overrideCount > 0) {
+                        Text(
+                            text = "$overrideCount app(s) using custom per-app image engine override",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
                     }
                 }
             }

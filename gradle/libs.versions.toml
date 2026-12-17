@@ -45,9 +45,11 @@ mlkitTextRecognition = "16.0.1"
 mlkitSegmentationSelfie = "16.0.0-beta6"
 mlkitFaceDetection = "16.1.7"
 mlkitPoseDetection = "18.0.0-beta5"
+tensorflowLite = "2.16.1"
 
 
 [libraries]
+tensorflow-lite = { group = "org.tensorflow", name = "tensorflow-lite", version.ref = "tensorflowLite" }
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "junitVersion" }

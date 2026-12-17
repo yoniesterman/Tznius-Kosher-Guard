@@ -4,9 +4,12 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import android.util.Log
+import com.example.data.model.ImageFilterEngineMode
 import com.example.data.model.PatchStyle
 import com.example.data.model.VisionStrictness
 import com.example.data.model.VisualFilterMode
+import com.example.vision.ClassifierVerdict
+import com.example.vision.ModestyClassifierEngine
 import com.example.vision.PoseSnapshot
 import com.example.vision.TzniusAnatomyAnalyzer
 import com.google.android.gms.tasks.Tasks
@@ -43,7 +46,9 @@ data class PhotoScanReport(
  *   are covered or removed; forearms/hands and lower calves/ankles stay visible.
  * - Clearly male subjects: ONLY the underwear / pelvic region is covered or removed.
  */
-class RegularAppPhotoAnalyzer {
+class RegularAppPhotoAnalyzer(
+    private val classifierEngine: ModestyClassifierEngine? = null
+) {
 
     private val initErrors = mutableListOf<String>()
 
@@ -101,7 +106,8 @@ class RegularAppPhotoAnalyzer {
         strictness: VisionStrictness,
         patchStyle: PatchStyle,
         displayWidth: Int = screenshot.width,
-        displayHeight: Int = screenshot.height
+        displayHeight: Int = screenshot.height,
+        engineMode: ImageFilterEngineMode = ImageFilterEngineMode.HIDE_PEOPLE_ONLY
     ): PhotoScanReport {
         val scrW = screenshot.width
         val scrH = screenshot.height
@@ -162,7 +168,8 @@ class RegularAppPhotoAnalyzer {
                     isExactPhotoContainer = true,
                     filterMode = filterMode,
                     strictness = strictness,
-                    patchStyle = patchStyle
+                    patchStyle = patchStyle,
+                    engineMode = engineMode
                 )
                 if (outcome.evaluated) imagesEvaluated++
                 if (outcome.hadPoseOrSegHit) poseOrSegHits++
@@ -200,7 +207,8 @@ class RegularAppPhotoAnalyzer {
                             isExactPhotoContainer = false,
                             filterMode = filterMode,
                             strictness = strictness,
-                            patchStyle = patchStyle
+                            patchStyle = patchStyle,
+                            engineMode = engineMode
                         )
                         if (outcome.evaluated) imagesEvaluated++
                         if (outcome.hadPoseOrSegHit) poseOrSegHits++
@@ -244,7 +252,8 @@ class RegularAppPhotoAnalyzer {
         isExactPhotoContainer: Boolean,
         filterMode: VisualFilterMode,
         strictness: VisionStrictness,
-        patchStyle: PatchStyle
+        patchStyle: PatchStyle,
+        engineMode: ImageFilterEngineMode = ImageFilterEngineMode.HIDE_PEOPLE_ONLY
     ): RegionInspectionOutcome {
         val regW = cropInBitmap.width()
         val regH = cropInBitmap.height()
@@ -275,6 +284,40 @@ class RegularAppPhotoAnalyzer {
 
         var regionError: String? = null
         try {
+            if (engineMode == ImageFilterEngineMode.ON_DEVICE_CLASSIFIER &&
+                classifierEngine != null &&
+                filterMode != VisualFilterMode.BLOCK_ALL_PHOTOS &&
+                isExactPhotoContainer
+            ) {
+                val cls = classifierEngine.classify(working, strictness)
+                when (cls.verdict) {
+                    ClassifierVerdict.MODESTY_VIOLATION -> {
+                        return RegionInspectionOutcome(
+                            patch = OverlayMaskPatch(
+                                screenRect = Rect(regionOnScreen),
+                                fillColor = defaultSolidFill(patchStyle),
+                                isFullPhotoRemoval = true,
+                                label = "Photo Hidden (AI Classifier)",
+                                containerRect = Rect(regionOnScreen)
+                            ),
+                            evaluated = true,
+                            hadPoseOrSegHit = true,
+                            error = null
+                        )
+                    }
+                    ClassifierVerdict.SAFE -> {
+                        return RegionInspectionOutcome(
+                            patch = null,
+                            evaluated = true,
+                            hadPoseOrSegHit = false,
+                            error = null
+                        )
+                    }
+                    ClassifierVerdict.BORDERLINE,
+                    ClassifierVerdict.UNAVAILABLE -> Unit // Fall through cleanly to TzniusAnatomyAnalyzer
+                }
+            }
+
             val inputImage = InputImage.fromBitmap(working, 0)
 
             // 1. Run bundled ML Kit Pose Detection (33 anatomical landmarks)
@@ -374,7 +417,8 @@ class RegularAppPhotoAnalyzer {
                 isExactPhotoContainer = isExactPhotoContainer,
                 filterMode = filterMode,
                 strictness = strictness,
-                patchStyle = patchStyle
+                patchStyle = patchStyle,
+                engineMode = engineMode
             )
             return RegionInspectionOutcome(
                 patch = patch,
@@ -389,6 +433,99 @@ class RegularAppPhotoAnalyzer {
         } finally {
             working.recycle()
         }
+    }
+
+    /**
+     * Fast person-presence check for [ImageFilterEngineMode.HIDE_PEOPLE_ONLY].
+     * Product-only photos (zero ML person pixels, zero pose landmarks, zero faces) stay untouched.
+     */
+    internal fun detectPersonPresence(
+        @Suppress("UNUSED_PARAMETER") pixels: IntArray,
+        w: Int,
+        h: Int,
+        personMask: FloatArray?,
+        maskW: Int,
+        maskH: Int,
+        faceRects: List<Rect>,
+        pose: PoseSnapshot?
+    ): Boolean {
+        if (w <= 0 || h <= 0) return false
+        if (pose != null && pose.hasUsableBodyLandmarks()) return true
+        if (faceRects.isNotEmpty()) return true
+        if (personMask != null && maskW > 0 && maskH > 0 && personMask.isNotEmpty()) {
+            var personPx = 0
+            var silPx = 0
+            for (v in personMask) {
+                if (v >= TzniusAnatomyAnalyzer.PERSON_CONFIDENCE_THRESHOLD) personPx++
+                if (v >= TzniusAnatomyAnalyzer.PURE_SILHOUETTE_CONFIDENCE_THRESHOLD) silPx++
+            }
+            val total = personMask.size.toFloat()
+            val personFrac = personPx.toFloat() / total
+            val silhouetteFallbackFrac = silPx.toFloat() / total
+            if (personFrac >= 0.04f || silhouetteFallbackFrac >= 0.04f) return true
+        }
+        return false
+    }
+
+    private fun computePersonScreenRect(
+        w: Int,
+        h: Int,
+        personMask: FloatArray?,
+        maskW: Int,
+        maskH: Int,
+        faceRects: List<Rect>,
+        pose: PoseSnapshot?,
+        regionOnScreen: Rect
+    ): Rect {
+        var minX = w
+        var minY = h
+        var maxX = 0
+        var maxY = 0
+
+        if (personMask != null && maskW > 0 && maskH > 0) {
+            for (my in 0 until maskH) {
+                val rowOff = my * maskW
+                val sy = (my * h) / maskH
+                for (mx in 0 until maskW) {
+                    if (personMask[rowOff + mx] >= TzniusAnatomyAnalyzer.PURE_SILHOUETTE_CONFIDENCE_THRESHOLD) {
+                        val sx = (mx * w) / maskW
+                        if (sx < minX) minX = sx
+                        if (sx > maxX) maxX = sx
+                        if (sy < minY) minY = sy
+                        if (sy > maxY) maxY = sy
+                    }
+                }
+            }
+        }
+        for (f in faceRects) {
+            minX = min(minX, f.left)
+            minY = min(minY, f.top)
+            maxX = max(maxX, f.right)
+            maxY = max(maxY, f.bottom)
+        }
+        if (pose != null) {
+            listOfNotNull(
+                pose.nose, pose.leftShoulder, pose.rightShoulder,
+                pose.leftElbow, pose.rightElbow, pose.leftHip, pose.rightHip,
+                pose.leftKnee, pose.rightKnee, pose.leftAnkle, pose.rightAnkle
+            ).filter { it.isConfident() }.forEach { pt ->
+                minX = min(minX, pt.x.toInt())
+                minY = min(minY, pt.y.toInt())
+                maxX = max(maxX, pt.x.toInt())
+                maxY = max(maxY, pt.y.toInt())
+            }
+        }
+        if (maxX <= minX || maxY <= minY) return Rect(regionOnScreen)
+        val scaleX = regionOnScreen.width().toFloat() / w.toFloat()
+        val scaleY = regionOnScreen.height().toFloat() / h.toFloat()
+        val padX = ((maxX - minX) * 0.16f).toInt().coerceAtLeast(10)
+        val padY = ((maxY - minY) * 0.12f).toInt().coerceAtLeast(10)
+        return Rect(
+            regionOnScreen.left + ((minX - padX).coerceAtLeast(0) * scaleX).toInt(),
+            regionOnScreen.top + ((minY - padY).coerceAtLeast(0) * scaleY).toInt(),
+            regionOnScreen.left + ((maxX + padX).coerceAtMost(w) * scaleX).toInt(),
+            regionOnScreen.top + ((maxY + padY).coerceAtMost(h) * scaleY).toInt()
+        )
     }
 
     /**
@@ -408,8 +545,38 @@ class RegularAppPhotoAnalyzer {
         filterMode: VisualFilterMode,
         strictness: VisionStrictness,
         patchStyle: PatchStyle,
-        pose: PoseSnapshot? = null
+        pose: PoseSnapshot? = null,
+        engineMode: ImageFilterEngineMode = ImageFilterEngineMode.ON_DEVICE_CLASSIFIER
     ): OverlayMaskPatch? {
+        if (filterMode != VisualFilterMode.BLOCK_ALL_PHOTOS &&
+            (engineMode == ImageFilterEngineMode.HIDE_PEOPLE_ONLY ||
+                engineMode == ImageFilterEngineMode.SAFE_BROWSER_FIRST)
+        ) {
+            val hasPerson = detectPersonPresence(
+                pixels = pixels,
+                w = w,
+                h = h,
+                personMask = personMask,
+                maskW = maskW,
+                maskH = maskH,
+                faceRects = faceRects,
+                pose = pose
+            )
+            if (!hasPerson) return null
+            val targetRect = if (isExactPhotoContainer) {
+                Rect(regionOnScreen)
+            } else {
+                computePersonScreenRect(w, h, personMask, maskW, maskH, faceRects, pose, regionOnScreen)
+            }
+            return OverlayMaskPatch(
+                screenRect = targetRect,
+                fillColor = defaultSolidFill(patchStyle),
+                isFullPhotoRemoval = true,
+                label = "Photo Hidden (Person Detected)",
+                containerRect = if (isExactPhotoContainer) Rect(regionOnScreen) else targetRect
+            )
+        }
+
         val eval = TzniusAnatomyAnalyzer.evaluateAnatomy(
             pixels = pixels,
             w = w,

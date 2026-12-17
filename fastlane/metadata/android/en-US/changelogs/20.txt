@@ -1,0 +1,8 @@
+Tznius Guard v2.2.4 (Build 20):
+- Dual Global App Policy Mode: Switch anytime between Allowlist ("Filter All Except Whitelisted") and Blocklist ("Allow All Except Blacklisted") on the Apps tab, with per-app image filtering engine overrides.
+- Three Selectable Image Filtering Engines in Settings:
+  * Hide Photos With People (fast person-presence filter ideal for Amazon, Target, and Walmart — keeps product-only photos visible).
+  * AI Image Classifier (bundled TensorFlow Lite modesty classifier with automatic anatomical fallback).
+  * Safe Browser Mode (pre-render web image filtering with Amazon, Target, and Walmart shortcuts).
+- Tap-to-Verify & Hold-to-Rescan floating pills on hidden full-photo placeholders (Admin PIN protected).
+- Always auto-exempts Phone Dialer, Home Launcher, System UI, Settings, and IME keyboards.

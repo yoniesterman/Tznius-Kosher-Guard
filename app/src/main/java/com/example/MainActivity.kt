@@ -517,7 +517,11 @@ private fun TzniusGuardRoot(
                             GuardTab.APPS -> AppsScreen(
                                 uiState = uiState,
                                 onUnlock = { pin, cb -> viewModel.unlockWithPassword(pin, cb) },
+                                onSetAppFilterPolicyMode = { viewModel.setAppFilterPolicyMode(it) },
                                 onSetAppPolicy = { app, mode -> viewModel.setAppPolicy(app, mode) },
+                                onSetAppImageEngineOverride = { app, engine ->
+                                    viewModel.setAppImageEngineOverride(app, engine)
+                                },
                                 onToggleLockNewApps = { viewModel.setLockNewAppsUntilApproved(it) },
                                 onUpdateWhatsAppSubToggles = { ch, st, metaAi, ph ->
                                     viewModel.updateWhatsAppSubToggles(ch, st, metaAi, ph)
@@ -542,6 +546,7 @@ private fun TzniusGuardRoot(
                                 onUnlock = { pin, cb -> viewModel.unlockWithPassword(pin, cb) },
                                 onRelockNow = { viewModel.relockImmediately() },
                                 onChangePassword = { curr, next, cb -> viewModel.changePassword(curr, next, cb) },
+                                onSetImageFilterEngineMode = { viewModel.setImageFilterEngineMode(it) },
                                 onSetVisualFilterMode = { viewModel.setVisualFilterMode(it) },
                                 onSetVisionStrictness = { viewModel.setVisionStrictness(it) },
                                 onSetPatchStyle = { viewModel.setPatchStyle(it) },
@@ -616,6 +621,10 @@ private fun TzniusGuardRoot(
                                 onSetLockUsbDebugging = { viewModel.setLockUsbDebugging(it) },
                                 onSetLockToSafeBrowser = { viewModel.setLockToSafeBrowser(it) },
                                 onOpenAccessibilitySettings = { openAccessibilitySettings() },
+                                onOpenSafeBrowser = {
+                                    browserOpenUrl = null
+                                    isBrowserOpen = true
+                                },
                                 onShowCopiedMessage = { msg -> viewModel.showInfoBanner(msg) }
                             )
                         }

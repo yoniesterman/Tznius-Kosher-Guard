@@ -3,6 +3,9 @@ package com.example.accessibility
 import android.graphics.Color
 import android.graphics.Rect
 import android.view.accessibility.AccessibilityNodeInfo
+import com.example.data.model.AppFilterPolicyMode
+import com.example.data.model.AppPolicyMode
+import com.example.data.model.ImageFilterEngineMode
 import com.example.security.GuardSettingsSnapshot
 import com.example.vision.OnScreenContentShield
 import kotlin.math.max
@@ -67,6 +70,17 @@ object AccessibilityTreePolicyEngine {
         "com.samsung.android.settings",
         "com.miui.securitycenter",
         "com.coloros.safecenter"
+    )
+
+    val DIALER_PACKAGES = setOf(
+        "com.google.android.dialer",
+        "com.android.dialer",
+        "com.samsung.android.dialer",
+        "com.android.phone",
+        "com.android.incallui",
+        "com.android.server.telecom",
+        "com.android.emergency",
+        "com.samsung.android.incallui"
     )
 
     val BROWSER_PACKAGES = setOf(
@@ -170,6 +184,11 @@ object AccessibilityTreePolicyEngine {
             if (isTzniusAccessibilitySettingsScreen(nodes)) {
                 return TreePolicyResult(shouldBlockSettingsTamper = true)
             }
+        }
+
+        // 1b. Never filter or inject photo/UI overlays over dialer or IME packages
+        if (isDialerPackage(packageName) || isKeyboardImePackage(packageName) || packageName == "com.android.systemui") {
+            return TreePolicyResult()
         }
 
         val uiMasks = mutableListOf<OverlayMaskPatch>()
@@ -375,6 +394,66 @@ object AccessibilityTreePolicyEngine {
             lower == "com.miui.home" ||
             lower == "com.huawei.android.launcher"
     }
+
+    fun isDialerPackage(packageName: String): Boolean {
+        if (packageName.isBlank()) return false
+        if (packageName in DIALER_PACKAGES) return true
+        val lower = packageName.lowercase()
+        return lower.endsWith(".dialer") || lower.contains(".incallui")
+    }
+
+    fun isKeyboardImePackage(packageName: String): Boolean {
+        val lower = packageName.lowercase()
+        return lower.contains("inputmethod") ||
+            lower.contains("honeyboard") ||
+            lower.contains("swiftkey") ||
+            lower.contains("gboard") ||
+            lower.contains("keyboard")
+    }
+
+    fun isAutoExemptPackage(
+        packageName: String,
+        ownPackage: String,
+        launcherPackages: Set<String> = emptySet(),
+        includeSettings: Boolean = true
+    ): Boolean {
+        if (packageName.isBlank()) return true
+        if (packageName == ownPackage) return true
+        if (packageName == "com.android.systemui") return true
+        if (isLauncherPackage(packageName, launcherPackages)) return true
+        if (isDialerPackage(packageName)) return true
+        if (includeSettings && packageName in SETTINGS_PACKAGES) return true
+        if (isKeyboardImePackage(packageName)) return true
+        return false
+    }
+
+    fun resolveEffectiveAppPolicy(
+        packageName: String,
+        explicitPolicyMode: AppPolicyMode?,
+        appFilterPolicyMode: AppFilterPolicyMode,
+        ownPackage: String,
+        launcherPackages: Set<String> = emptySet()
+    ): AppPolicyMode {
+        if (packageName in SETTINGS_PACKAGES) {
+            return if (explicitPolicyMode == AppPolicyMode.BLOCKED) {
+                AppPolicyMode.BLOCKED
+            } else {
+                AppPolicyMode.TRUSTED_BYPASS
+            }
+        }
+        if (isAutoExemptPackage(packageName, ownPackage, launcherPackages, includeSettings = false)) {
+            return AppPolicyMode.TRUSTED_BYPASS
+        }
+        return when (appFilterPolicyMode) {
+            AppFilterPolicyMode.ALLOWLIST_DEFAULT_FILTER -> explicitPolicyMode ?: AppPolicyMode.FILTERED
+            AppFilterPolicyMode.BLOCKLIST_DEFAULT_ALLOW -> explicitPolicyMode ?: AppPolicyMode.TRUSTED_BYPASS
+        }
+    }
+
+    fun resolveEffectiveImageEngine(
+        overrideEngine: ImageFilterEngineMode?,
+        globalEngine: ImageFilterEngineMode
+    ): ImageFilterEngineMode = overrideEngine ?: globalEngine
 
     private fun isTzniusAccessibilitySettingsScreen(nodes: List<AccessibilityNodeSnapshot>): Boolean {
         val allText = nodes.joinToString(" ") { it.combinedLabel }.lowercase()

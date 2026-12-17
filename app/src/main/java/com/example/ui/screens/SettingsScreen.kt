@@ -17,6 +17,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudUpload
@@ -28,6 +29,8 @@ import androidx.compose.material.icons.filled.HideImage
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.PersonOff
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Save
@@ -58,6 +61,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -68,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.model.BackupFileSummary
 import com.example.data.model.DigestFrequency
+import com.example.data.model.ImageFilterEngineMode
 import com.example.data.model.PatchStyle
 import com.example.data.model.VisionAppScope
 import com.example.data.model.VisionStrictness
@@ -76,6 +81,7 @@ import com.example.security.GuardDeviceAdminReceiver
 import com.example.ui.GuardUiState
 import com.example.ui.components.AdminLockGateCard
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.vision.ModestyClassifierEngine
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -86,6 +92,7 @@ fun SettingsScreen(
     onUnlock: (String, (Boolean, String?) -> Unit) -> Unit,
     onRelockNow: () -> Unit,
     onChangePassword: (String, String, (Boolean) -> Unit) -> Unit,
+    onSetImageFilterEngineMode: (ImageFilterEngineMode) -> Unit,
     onSetVisualFilterMode: (VisualFilterMode) -> Unit,
     onSetVisionStrictness: (VisionStrictness) -> Unit,
     onSetPatchStyle: (PatchStyle) -> Unit,
@@ -114,6 +121,7 @@ fun SettingsScreen(
     onSetLockUsbDebugging: (Boolean) -> Unit,
     onSetLockToSafeBrowser: (Boolean) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenSafeBrowser: () -> Unit,
     onShowCopiedMessage: (String) -> Unit
 ) {
     if (!uiState.isUnlocked) {
@@ -126,7 +134,14 @@ fun SettingsScreen(
         return
     }
 
+    val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
+    val classifierStatus = remember {
+        val probe = ModestyClassifierEngine(context)
+        val summary = probe.statusSummary
+        probe.close()
+        summary
+    }
 
     var currentPin by remember { mutableStateOf("") }
     var newPin by remember { mutableStateOf("") }
@@ -395,6 +410,124 @@ fun SettingsScreen(
                                 "Enable System-Wide Accessibility Shield"
                             }
                         )
+                    }
+
+                    Text("Image Filtering Engine", style = MaterialTheme.typography.titleSmall)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ImageFilterEngineMode.entries.forEach { engine ->
+                            val selected = uiState.settings.imageFilterEngineMode == engine
+                            val engineIcon = when (engine) {
+                                ImageFilterEngineMode.HIDE_PEOPLE_ONLY -> Icons.Filled.PersonOff
+                                ImageFilterEngineMode.ON_DEVICE_CLASSIFIER -> Icons.Filled.AutoAwesome
+                                ImageFilterEngineMode.SAFE_BROWSER_FIRST -> Icons.Filled.Public
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                },
+                                border = BorderStroke(
+                                    width = if (selected) 1.5.dp else 1.dp,
+                                    color = if (selected) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.outlineVariant
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .selectable(
+                                        selected = selected,
+                                        role = Role.RadioButton,
+                                        onClick = { onSetImageFilterEngineMode(engine) }
+                                    )
+                                    .testTag("engine_mode_${engine.name.lowercase()}")
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = engineIcon,
+                                            contentDescription = engine.label,
+                                            tint = if (selected) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = engine.label,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                }
+                                            )
+                                            Text(
+                                                text = engine.description,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                }
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Icon(
+                                            imageVector = if (selected) {
+                                                Icons.Filled.CheckCircle
+                                            } else {
+                                                Icons.Filled.RadioButtonUnchecked
+                                            },
+                                            contentDescription = if (selected) "Selected" else "Not selected",
+                                            tint = if (selected) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+
+                                    if (engine == ImageFilterEngineMode.ON_DEVICE_CLASSIFIER) {
+                                        Text(
+                                            text = "Classifier status: $classifierStatus",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (selected) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            }
+                                        )
+                                    } else if (engine == ImageFilterEngineMode.SAFE_BROWSER_FIRST && selected) {
+                                        FilledTonalButton(
+                                            onClick = onOpenSafeBrowser,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("settings_launch_safe_browser_button")
+                                        ) {
+                                            Icon(Icons.Filled.Public, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("Launch Safe Browser")
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     Text("Questionable Image Handling", style = MaterialTheme.typography.titleSmall)

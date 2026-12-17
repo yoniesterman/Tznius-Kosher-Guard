@@ -16,8 +16,8 @@ android {
     applicationId = "com.scriptedgenius.tzniusguard"
     minSdk = 24
     targetSdk = 36
-    versionCode = 19
-    versionName = "2.2.3"
+    versionCode = 20
+    versionName = "2.2.4"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -138,6 +138,8 @@ dependencies {
   implementation(libs.mlkit.segmentation.selfie)
   implementation(libs.mlkit.face.detection)
   implementation(libs.mlkit.pose.detection)
+  // On-device TensorFlow Lite runtime for bundled modesty/NSFW classifier (assets/modesty_classifier.tflite)
+  implementation(libs.tensorflow.lite)
   // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
   // implementation(libs.play.services.location)

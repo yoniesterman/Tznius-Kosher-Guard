@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import com.example.accessibility.AccessibilityTreePolicyEngine
 import com.example.backup.EncryptedBackupManager
 import com.example.backup.RestoreResult
 import com.example.data.local.ActivityLogEntity
@@ -16,6 +18,7 @@ import com.example.data.model.AppPolicyMode
 import com.example.data.model.BackupFileSummary
 import com.example.data.model.ContentCategory
 import com.example.data.model.DomainRuleType
+import com.example.data.model.ImageFilterEngineMode
 import com.example.data.model.InstalledAppInfo
 import com.example.data.model.RuleAction
 import com.example.security.GuardDeviceAdminReceiver
@@ -82,6 +85,21 @@ class GuardRepository(
         database.domainRuleDao().deleteById(id)
     }
 
+    fun resolveLauncherPackageNames(): Set<String> {
+        val pm = context.packageManager
+        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(
+                homeIntent,
+                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        }
+        return resolved.mapNotNull { it.activityInfo?.packageName?.takeIf { p -> p.isNotBlank() } }.toSet()
+    }
+
     suspend fun loadInstalledLauncherApps(): List<InstalledAppInfo> = withContext(Dispatchers.IO) {
         val pm = context.packageManager
         val intent = Intent(Intent.ACTION_MAIN).apply {
@@ -89,21 +107,43 @@ class GuardRepository(
         }
         val resolved = pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
         val savedPolicies = database.appPolicyDao().getAllSnapshot().associateBy { it.packageName }
+        val settings = securityManager.getSettingsSnapshot()
+        val launcherPkgs = resolveLauncherPackageNames()
 
         resolved
             .map { it.activityInfo.packageName }
             .distinct()
-            .filter { it != context.packageName }
+            .filter { pkg ->
+                !AccessibilityTreePolicyEngine.isAutoExemptPackage(
+                    packageName = pkg,
+                    ownPackage = context.packageName,
+                    launcherPackages = launcherPkgs,
+                    includeSettings = false // Keep Settings visible only if user explicitly wants to inspect/lock it
+                )
+            }
             .mapNotNull { pkg ->
                 val appInfo = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull() ?: return@mapNotNull null
                 val label = pm.getApplicationLabel(appInfo).toString().ifBlank { pkg }
                 val existing = savedPolicies[pkg]
+                val explicitMode = existing?.let {
+                    runCatching { AppPolicyMode.valueOf(it.policyMode) }.getOrNull()
+                }
+                val effectiveMode = AccessibilityTreePolicyEngine.resolveEffectiveAppPolicy(
+                    packageName = pkg,
+                    explicitPolicyMode = explicitMode,
+                    appFilterPolicyMode = settings.appFilterPolicyMode,
+                    ownPackage = context.packageName,
+                    launcherPackages = launcherPkgs
+                )
+                val engineOverride = existing?.imageEngineOverride?.let { raw ->
+                    runCatching { ImageFilterEngineMode.valueOf(raw) }.getOrNull()
+                }
                 InstalledAppInfo(
                     packageName = pkg,
                     label = label,
-                    policyMode = existing?.let {
-                        runCatching { AppPolicyMode.valueOf(it.policyMode) }.getOrNull()
-                    } ?: AppPolicyMode.FILTERED,
+                    policyMode = effectiveMode,
+                    imageEngineOverride = engineOverride,
+                    hasExplicitPolicy = existing != null,
                     waBlockChannels = existing?.waBlockChannels ?: true,
                     waBlockStatus = existing?.waBlockStatus ?: true,
                     waBlockMetaAi = existing?.waBlockMetaAi ?: true,
@@ -121,6 +161,7 @@ class GuardRepository(
                 packageName = app.packageName,
                 appLabel = app.label,
                 policyMode = mode.name,
+                imageEngineOverride = app.imageEngineOverride?.name,
                 waBlockChannels = app.waBlockChannels,
                 waBlockStatus = app.waBlockStatus,
                 waBlockMetaAi = app.waBlockMetaAi,
@@ -133,6 +174,24 @@ class GuardRepository(
         syncDeviceOwnerSuspensions()
     }
 
+    suspend fun setAppImageEngineOverride(app: InstalledAppInfo, engine: ImageFilterEngineMode?) {
+        database.appPolicyDao().upsert(
+            AppPolicyEntity(
+                packageName = app.packageName,
+                appLabel = app.label,
+                policyMode = app.policyMode.name,
+                imageEngineOverride = engine?.name,
+                waBlockChannels = app.waBlockChannels,
+                waBlockStatus = app.waBlockStatus,
+                waBlockMetaAi = app.waBlockMetaAi,
+                waMaskProfilePhotos = app.waMaskProfilePhotos,
+                ytBlockShorts = app.ytBlockShorts,
+                ytBlockHomeFeed = app.ytBlockHomeFeed,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
     suspend fun updateAppSubToggles(
         packageName: String,
         appLabel: String,
@@ -142,13 +201,15 @@ class GuardRepository(
         waBlockMetaAi: Boolean,
         waMaskProfilePhotos: Boolean,
         ytBlockShorts: Boolean,
-        ytBlockHomeFeed: Boolean
+        ytBlockHomeFeed: Boolean,
+        imageEngineOverride: ImageFilterEngineMode? = null
     ) {
         database.appPolicyDao().upsert(
             AppPolicyEntity(
                 packageName = packageName,
                 appLabel = appLabel,
                 policyMode = policyMode.name,
+                imageEngineOverride = imageEngineOverride?.name,
                 waBlockChannels = waBlockChannels,
                 waBlockStatus = waBlockStatus,
                 waBlockMetaAi = waBlockMetaAi,

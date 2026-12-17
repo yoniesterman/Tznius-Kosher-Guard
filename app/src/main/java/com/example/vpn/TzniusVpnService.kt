@@ -17,6 +17,8 @@ import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.TzniusGuardApp
+import com.example.accessibility.AccessibilityTreePolicyEngine
+import com.example.data.model.AppFilterPolicyMode
 import com.example.data.model.AppPolicyMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -137,9 +139,38 @@ class TzniusVpnService : VpnService() {
     private suspend fun rebuildVpnTunnel() {
         stopVpnTunnel(clearState = false)
 
-        val trustedPackages = app.database.appPolicyDao().getAllSnapshot()
-            .filter { it.policyMode == AppPolicyMode.TRUSTED_BYPASS.name }
-            .map { it.packageName }
+        val settings = app.securityManager.getSettingsSnapshot()
+        val policies = app.database.appPolicyDao().getAllSnapshot()
+        val policyMap = policies.associateBy { it.packageName }
+        val launcherPkgs = app.repository.resolveLauncherPackageNames()
+
+        val bypassedPackages = buildSet {
+            add(packageName)
+            addAll(AccessibilityTreePolicyEngine.DIALER_PACKAGES)
+            addAll(AccessibilityTreePolicyEngine.SETTINGS_PACKAGES.filter {
+                policyMap[it]?.policyMode != AppPolicyMode.BLOCKED.name
+            })
+            addAll(launcherPkgs)
+
+            when (settings.appFilterPolicyMode) {
+                AppFilterPolicyMode.ALLOWLIST_DEFAULT_FILTER -> {
+                    policies
+                        .filter { it.policyMode == AppPolicyMode.TRUSTED_BYPASS.name }
+                        .forEach { add(it.packageName) }
+                }
+                AppFilterPolicyMode.BLOCKLIST_DEFAULT_ALLOW -> {
+                    val installed = app.repository.loadInstalledLauncherApps()
+                    for (item in installed) {
+                        if (item.policyMode == AppPolicyMode.TRUSTED_BYPASS) {
+                            add(item.packageName)
+                        }
+                    }
+                    policies
+                        .filter { it.policyMode == AppPolicyMode.TRUSTED_BYPASS.name }
+                        .forEach { add(it.packageName) }
+                }
+            }
+        }
 
         val builder = Builder()
             .setSession("Tznius Guard DNS Shield")
@@ -159,9 +190,8 @@ class TzniusVpnService : VpnService() {
             builder.setMetered(false)
         }
 
-        // Exclude self and Trusted/Bypass apps ONLY via addDisallowedApplication
-        runCatching { builder.addDisallowedApplication(packageName) }
-        for (pkg in trustedPackages) {
+        // Exclude self, auto-exempts, and Trusted/Bypass (or non-blacklisted in Blocklist mode)
+        for (pkg in bypassedPackages) {
             runCatching { builder.addDisallowedApplication(pkg) }
         }
 

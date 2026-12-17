@@ -7,8 +7,10 @@ import com.example.data.local.AppPolicyEntity
 import com.example.data.local.CategoryPolicyEntity
 import com.example.data.local.DomainRuleEntity
 import com.example.data.local.TzniusDatabase
+import com.example.data.model.AppFilterPolicyMode
 import com.example.data.model.BackupFileSummary
 import com.example.data.model.DigestFrequency
+import com.example.data.model.ImageFilterEngineMode
 import com.example.data.model.PatchStyle
 import com.example.data.model.RetentionWindow
 import com.example.data.model.VisionAppScope
@@ -86,6 +88,7 @@ class EncryptedBackupManager(
                         put("packageName", app.packageName)
                         put("appLabel", app.appLabel)
                         put("policyMode", app.policyMode)
+                        put("imageEngineOverride", app.imageEngineOverride ?: JSONObject.NULL)
                         put("waBlockChannels", app.waBlockChannels)
                         put("waBlockStatus", app.waBlockStatus)
                         put("waBlockMetaAi", app.waBlockMetaAi)
@@ -100,6 +103,8 @@ class EncryptedBackupManager(
             put("settings", JSONObject().apply {
                 put("lockNewAppsUntilApproved", settings.lockNewAppsUntilApproved)
                 put("lockToSafeBrowser", settings.lockToSafeBrowser)
+                put("appFilterPolicyMode", settings.appFilterPolicyMode.name)
+                put("imageFilterEngineMode", settings.imageFilterEngineMode.name)
                 put("visualFilterMode", settings.visualFilterMode.name)
                 put("visionStrictness", settings.visionStrictness.name)
                 put("patchStyle", settings.patchStyle.name)
@@ -240,6 +245,8 @@ class EncryptedBackupManager(
                             packageName = obj.getString("packageName"),
                             appLabel = obj.optString("appLabel", obj.getString("packageName")),
                             policyMode = obj.getString("policyMode"),
+                            imageEngineOverride = obj.optString("imageEngineOverride", "")
+                                .takeIf { it.isNotBlank() && it != "null" },
                             waBlockChannels = obj.optBoolean("waBlockChannels", true),
                             waBlockStatus = obj.optBoolean("waBlockStatus", true),
                             waBlockMetaAi = obj.optBoolean("waBlockMetaAi", true),
@@ -271,6 +278,10 @@ class EncryptedBackupManager(
                 securityManager.setLockToSafeBrowser(
                     s.optBoolean("lockToSafeBrowser", false)
                 )
+                runCatching { AppFilterPolicyMode.valueOf(s.optString("appFilterPolicyMode")) }
+                    .getOrNull()?.let { securityManager.setAppFilterPolicyMode(it) }
+                runCatching { ImageFilterEngineMode.valueOf(s.optString("imageFilterEngineMode")) }
+                    .getOrNull()?.let { securityManager.setImageFilterEngineMode(it) }
                 runCatching { VisualFilterMode.valueOf(s.optString("visualFilterMode")) }
                     .getOrNull()?.let { securityManager.setVisualFilterMode(it) }
                 runCatching { VisionStrictness.valueOf(s.optString("visionStrictness")) }

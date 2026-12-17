@@ -9,9 +9,12 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.util.Log
 import android.util.LruCache
+import com.example.data.model.ImageFilterEngineMode
 import com.example.data.model.PatchStyle
 import com.example.data.model.VisionStrictness
 import com.example.data.model.VisualFilterMode
+import com.example.vision.ClassifierVerdict
+import com.example.vision.ModestyClassifierEngine
 import com.example.vision.PoseSnapshot
 import com.example.vision.TzniusAnatomyAnalyzer
 import com.google.android.gms.tasks.Tasks
@@ -51,7 +54,9 @@ data class FilteredImageResponse(
  * - 100% solid opaque pixel replacement baked right into the returned image (physically
  *   impossible to see through, zero drift, native 120fps scrolling)!
  */
-class SafeBrowserImageFilter {
+class SafeBrowserImageFilter(
+    private val classifierEngine: ModestyClassifierEngine? = null
+) {
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
@@ -102,9 +107,10 @@ class SafeBrowserImageFilter {
         filterMode: VisualFilterMode,
         strictness: VisionStrictness,
         patchStyle: PatchStyle,
-        isWhitelistedSite: Boolean
+        isWhitelistedSite: Boolean,
+        engineMode: ImageFilterEngineMode = ImageFilterEngineMode.HIDE_PEOPLE_ONLY
     ): FilteredImageResponse? {
-        val cacheKey = "${filterMode.name}|${strictness.name}|${patchStyle.name}|$isWhitelistedSite|$url"
+        val cacheKey = "${engineMode.name}|${filterMode.name}|${strictness.name}|${patchStyle.name}|$isWhitelistedSite|$url"
         imageCache.get(cacheKey)?.let { cachedBytes ->
             return FilteredImageResponse(
                 bytes = cachedBytes,
@@ -177,7 +183,8 @@ class SafeBrowserImageFilter {
                     bitmap = bitmap,
                     filterMode = filterMode,
                     strictness = strictness,
-                    patchStyle = patchStyle
+                    patchStyle = patchStyle,
+                    engineMode = engineMode
                 )
                 return if (decision != null) {
                     imageCache.put(cacheKey, decision.bytes)
@@ -210,11 +217,38 @@ class SafeBrowserImageFilter {
         bitmap: Bitmap,
         filterMode: VisualFilterMode,
         strictness: VisionStrictness,
-        patchStyle: PatchStyle
+        patchStyle: PatchStyle,
+        engineMode: ImageFilterEngineMode = ImageFilterEngineMode.HIDE_PEOPLE_ONLY
     ): FilteredImageResponse? {
         val w = bitmap.width
         val h = bitmap.height
         if (w < 32 || h < 32) return null
+
+        if (engineMode == ImageFilterEngineMode.ON_DEVICE_CLASSIFIER &&
+            classifierEngine != null &&
+            filterMode != VisualFilterMode.BLOCK_ALL_PHOTOS
+        ) {
+            val cls = classifierEngine.classify(bitmap, strictness)
+            when (cls.verdict) {
+                ClassifierVerdict.MODESTY_VIOLATION -> {
+                    val png = renderSolidHiddenPhotoPng(
+                        width = w.coerceIn(120, 640),
+                        height = h.coerceIn(100, 640),
+                        patchStyle = patchStyle,
+                        label = "Photo Hidden (AI Classifier)"
+                    )
+                    return FilteredImageResponse(
+                        bytes = png,
+                        mimeType = "image/png",
+                        wasModified = true,
+                        reason = cls.reason
+                    )
+                }
+                ClassifierVerdict.SAFE -> return null
+                ClassifierVerdict.BORDERLINE,
+                ClassifierVerdict.UNAVAILABLE -> Unit // Fall through cleanly to TzniusAnatomyAnalyzer
+            }
+        }
 
         val inputImage = InputImage.fromBitmap(bitmap, 0)
 
@@ -284,14 +318,15 @@ class SafeBrowserImageFilter {
             pose = poseSnapshot,
             filterMode = filterMode,
             strictness = strictness,
-            patchStyle = patchStyle
+            patchStyle = patchStyle,
+            engineMode = engineMode
         )
     }
 
     /**
      * Pure deterministic pixel evaluator (unit-testable without native TFLite runtime) that applies
-     * [TzniusAnatomyAnalyzer] and either removes the entire photo or paints 100% solid opaque
-     * modesty covers strictly onto exposed skin in forbidden anatomical zones.
+     * [ImageFilterEngineMode.HIDE_PEOPLE_ONLY] or [TzniusAnatomyAnalyzer] and either removes the entire
+     * photo or paints 100% solid opaque modesty covers strictly onto exposed skin in forbidden zones.
      */
     internal fun evaluatePersonMaskAndBuildOutput(
         pixels: IntArray,
@@ -304,8 +339,38 @@ class SafeBrowserImageFilter {
         filterMode: VisualFilterMode,
         strictness: VisionStrictness,
         patchStyle: PatchStyle,
-        pose: PoseSnapshot? = null
+        pose: PoseSnapshot? = null,
+        engineMode: ImageFilterEngineMode = ImageFilterEngineMode.SAFE_BROWSER_FIRST
     ): FilteredImageResponse? {
+        if (filterMode != VisualFilterMode.BLOCK_ALL_PHOTOS &&
+            engineMode == ImageFilterEngineMode.HIDE_PEOPLE_ONLY
+        ) {
+            val hasPose = pose != null && pose.hasUsableBodyLandmarks()
+            var hasSegPerson = false
+            if (personMask != null && maskW > 0 && maskH > 0 && personMask.isNotEmpty()) {
+                var silPx = 0
+                for (v in personMask) {
+                    if (v >= TzniusAnatomyAnalyzer.PURE_SILHOUETTE_CONFIDENCE_THRESHOLD) silPx++
+                }
+                hasSegPerson = (silPx.toFloat() / personMask.size.toFloat()) >= 0.04f
+            }
+            if (!hasPose && faceRects.isEmpty() && !hasSegPerson) {
+                return null
+            }
+            val png = renderSolidHiddenPhotoPng(
+                width = w.coerceIn(120, 640),
+                height = h.coerceIn(100, 640),
+                patchStyle = patchStyle,
+                label = "Photo Hidden (Person Detected)"
+            )
+            return FilteredImageResponse(
+                bytes = png,
+                mimeType = "image/png",
+                wasModified = true,
+                reason = "Hide People mode detected a person in web photo"
+            )
+        }
+
         val eval = TzniusAnatomyAnalyzer.evaluateAnatomy(
             pixels = pixels,
             w = w,
@@ -551,7 +616,7 @@ class SafeBrowserImageFilter {
         private const val TAG = "SafeBrowserImageFilter"
         private const val PERSON_CONFIDENCE_THRESHOLD = 0.60f
         private const val MIN_PHOTO_DIM_PX = 84
-        private const val MAX_DECODE_DIM_PX = 384
+        private const val MAX_DECODE_DIM_PX = 640
         private const val MAX_IMAGE_BYTES = 12 * 1024 * 1024
 
         fun looksLikeRasterImageRequest(url: String, acceptHeader: String?): Boolean {

@@ -29,6 +29,7 @@ data class AppPolicyEntity(
     @PrimaryKey val packageName: String,
     val appLabel: String,
     val policyMode: String, // FILTERED, TRUSTED_BYPASS, BLOCKED
+    val imageEngineOverride: String? = null, // null = Global Default, or ImageFilterEngineMode.name
     val waBlockChannels: Boolean = true,
     val waBlockStatus: Boolean = true,
     val waBlockMetaAi: Boolean = true,

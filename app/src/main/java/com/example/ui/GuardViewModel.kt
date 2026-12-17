@@ -9,11 +9,13 @@ import com.example.data.local.ActivityLogEntity
 import com.example.data.local.CategoryPolicyEntity
 import com.example.data.local.DomainRuleEntity
 import com.example.data.model.ActivityEventType
+import com.example.data.model.AppFilterPolicyMode
 import com.example.data.model.AppPolicyMode
 import com.example.data.model.BackupFileSummary
 import com.example.data.model.ContentCategory
 import com.example.data.model.DigestFrequency
 import com.example.data.model.DomainRuleType
+import com.example.data.model.ImageFilterEngineMode
 import com.example.data.model.InstalledAppInfo
 import com.example.data.model.PatchStyle
 import com.example.data.model.RetentionWindow
@@ -426,6 +428,43 @@ class GuardViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setAppFilterPolicyMode(mode: AppFilterPolicyMode) {
+        recordUserActivity()
+        viewModelScope.launch {
+            security.setAppFilterPolicyMode(mode)
+            val refreshed = repository.loadInstalledLauncherApps()
+            _installedApps.value = refreshed
+
+            if (_uiState.value.lockdownStatus.isAlwaysOnVpnLocked) {
+                val trusted = refreshed
+                    .filter { it.policyMode == AppPolicyMode.TRUSTED_BYPASS }
+                    .map { it.packageName }
+                    .toSet()
+                GuardDeviceAdminReceiver.applyAlwaysOnVpnLockdown(app, trusted, enabled = true)
+            }
+
+            TzniusVpnService.rebuildTunnel(app)
+            postBanner("${mode.label} enabled (${refreshed.count { it.policyMode != AppPolicyMode.TRUSTED_BYPASS }} apps filtered)")
+        }
+    }
+
+    fun setAppImageEngineOverride(appInfo: InstalledAppInfo, engine: ImageFilterEngineMode?) {
+        recordUserActivity()
+        viewModelScope.launch {
+            repository.setAppImageEngineOverride(appInfo, engine)
+            _installedApps.value = repository.loadInstalledLauncherApps()
+            postBanner("${appInfo.label}: ${engine?.label ?: "Global Default Engine"}")
+        }
+    }
+
+    fun setImageFilterEngineMode(mode: ImageFilterEngineMode) {
+        recordUserActivity()
+        viewModelScope.launch {
+            security.setImageFilterEngineMode(mode)
+            postBanner("Image Filtering Engine: ${mode.label}")
+        }
+    }
+
     fun setAppPolicy(appInfo: InstalledAppInfo, mode: AppPolicyMode) {
         recordUserActivity()
         viewModelScope.launch {
@@ -468,7 +507,8 @@ class GuardViewModel(application: Application) : AndroidViewModel(application) {
                     waBlockMetaAi = blockMetaAi,
                     waMaskProfilePhotos = maskProfilePhotos,
                     ytBlockShorts = existing?.ytBlockShorts ?: true,
-                    ytBlockHomeFeed = existing?.ytBlockHomeFeed ?: false
+                    ytBlockHomeFeed = existing?.ytBlockHomeFeed ?: false,
+                    imageEngineOverride = existing?.imageEngineOverride
                 )
             }
             _installedApps.value = repository.loadInstalledLauncherApps()
@@ -493,7 +533,8 @@ class GuardViewModel(application: Application) : AndroidViewModel(application) {
                 waBlockMetaAi = existing?.waBlockMetaAi ?: true,
                 waMaskProfilePhotos = existing?.waMaskProfilePhotos ?: true,
                 ytBlockShorts = blockShorts,
-                ytBlockHomeFeed = blockHomeFeed
+                ytBlockHomeFeed = blockHomeFeed,
+                imageEngineOverride = existing?.imageEngineOverride
             )
             _installedApps.value = repository.loadInstalledLauncherApps()
             TzniusVpnService.reloadRules(app)

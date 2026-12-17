@@ -18,7 +18,7 @@ import kotlinx.coroutines.launch
         AppPolicyEntity::class,
         ActivityLogEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class TzniusDatabase : RoomDatabase() {
@@ -37,6 +37,12 @@ abstract class TzniusDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE app_policies ADD COLUMN imageEngineOverride TEXT DEFAULT NULL")
+            }
+        }
+
         fun getInstance(context: Context): TzniusDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: buildDatabase(context.applicationContext).also { INSTANCE = it }
@@ -50,7 +56,7 @@ abstract class TzniusDatabase : RoomDatabase() {
                 TzniusDatabase::class.java,
                 "tznius_guard.db"
             )
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .fallbackToDestructiveMigration(true)
                 .addCallback(object : Callback() {
                     override fun onCreate(database: SupportSQLiteDatabase) {

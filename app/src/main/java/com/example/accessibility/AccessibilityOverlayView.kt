@@ -240,6 +240,10 @@ class AccessibilityOverlayView(context: Context) : View(context) {
 
     fun currentPhotoMaskRects(): List<Rect> = photoMasks.map { it.screenRect }
 
+    fun currentPhotoPatches(): List<OverlayMaskPatch> = photoMasks
+
+    fun fullPhotoRemovalPatches(): List<OverlayMaskPatch> = photoMasks.filter { it.isFullPhotoRemoval }
+
     fun clearPhotoMasks() {
         if (photoMasks.isNotEmpty() || pendingPhotoMasks.isNotEmpty()) {
             photoMasks = emptyList()

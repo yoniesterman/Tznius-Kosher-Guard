@@ -11,7 +11,9 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.model.AppFilterPolicyMode
 import com.example.data.model.DigestFrequency
+import com.example.data.model.ImageFilterEngineMode
 import com.example.data.model.PatchStyle
 import com.example.data.model.RetentionWindow
 import com.example.data.model.VisionAppScope
@@ -48,6 +50,8 @@ data class GuardSettingsSnapshot(
     val lockToSafeBrowser: Boolean = false,
     val failedPinAttempts: Int = 0,
     val pinLockoutUntilMillis: Long = 0L,
+    val appFilterPolicyMode: AppFilterPolicyMode = AppFilterPolicyMode.ALLOWLIST_DEFAULT_FILTER,
+    val imageFilterEngineMode: ImageFilterEngineMode = ImageFilterEngineMode.HIDE_PEOPLE_ONLY,
     val visualFilterMode: VisualFilterMode = VisualFilterMode.REMOVE_QUESTIONABLE_PHOTOS,
     val visionStrictness: VisionStrictness = VisionStrictness.STANDARD,
     val patchStyle: PatchStyle = PatchStyle.COLOR_MATCHED_SOLID,
@@ -105,6 +109,12 @@ class SecurityManager(context: Context) {
             lockToSafeBrowser = prefs[KEY_LOCK_TO_SAFE_BROWSER] ?: false,
             failedPinAttempts = prefs[KEY_FAILED_PIN_ATTEMPTS] ?: 0,
             pinLockoutUntilMillis = prefs[KEY_PIN_LOCKOUT_UNTIL] ?: 0L,
+            appFilterPolicyMode = prefs[KEY_APP_FILTER_POLICY_MODE]
+                ?.let { runCatching { AppFilterPolicyMode.valueOf(it) }.getOrNull() }
+                ?: AppFilterPolicyMode.ALLOWLIST_DEFAULT_FILTER,
+            imageFilterEngineMode = prefs[KEY_IMAGE_FILTER_ENGINE_MODE]
+                ?.let { runCatching { ImageFilterEngineMode.valueOf(it) }.getOrNull() }
+                ?: ImageFilterEngineMode.HIDE_PEOPLE_ONLY,
             visualFilterMode = prefs[KEY_VISUAL_FILTER_MODE]
                 ?.let { runCatching { VisualFilterMode.valueOf(it) }.getOrNull() }
                 ?: VisualFilterMode.REMOVE_QUESTIONABLE_PHOTOS,
@@ -282,6 +292,14 @@ class SecurityManager(context: Context) {
         dataStore.edit { it[KEY_LOCK_TO_SAFE_BROWSER] = locked }
     }
 
+    suspend fun setAppFilterPolicyMode(mode: AppFilterPolicyMode) {
+        dataStore.edit { it[KEY_APP_FILTER_POLICY_MODE] = mode.name }
+    }
+
+    suspend fun setImageFilterEngineMode(mode: ImageFilterEngineMode) {
+        dataStore.edit { it[KEY_IMAGE_FILTER_ENGINE_MODE] = mode.name }
+    }
+
     suspend fun setVisualFilterMode(mode: VisualFilterMode) {
         dataStore.edit { it[KEY_VISUAL_FILTER_MODE] = mode.name }
     }
@@ -406,6 +424,8 @@ class SecurityManager(context: Context) {
         private val KEY_LOCK_TO_SAFE_BROWSER = booleanPreferencesKey("lock_to_safe_browser")
         private val KEY_FAILED_PIN_ATTEMPTS = intPreferencesKey("failed_pin_attempts")
         private val KEY_PIN_LOCKOUT_UNTIL = longPreferencesKey("pin_lockout_until_millis")
+        private val KEY_APP_FILTER_POLICY_MODE = stringPreferencesKey("app_filter_policy_mode")
+        private val KEY_IMAGE_FILTER_ENGINE_MODE = stringPreferencesKey("image_filter_engine_mode")
         private val KEY_VISUAL_FILTER_MODE = stringPreferencesKey("visual_filter_mode")
         private val KEY_VISION_STRICTNESS = stringPreferencesKey("vision_strictness")
         private val KEY_PATCH_STYLE = stringPreferencesKey("vision_patch_style")

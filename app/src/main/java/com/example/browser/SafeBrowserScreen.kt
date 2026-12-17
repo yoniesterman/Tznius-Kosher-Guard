@@ -43,6 +43,9 @@ import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.ShoppingBag
+import androidx.compose.material.icons.filled.Storefront
+import com.example.vision.ModestyClassifierEngine
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -97,7 +100,10 @@ private val SAFE_HOME_BOOKMARKS = listOf(
     QuickBookmark("Sefaria", "Torah texts & Tanakh", "https://www.sefaria.org", Icons.Filled.MenuBook),
     QuickBookmark("Chabad.org", "Jewish learning & zmanim", "https://www.chabad.org", Icons.Filled.MenuBook),
     QuickBookmark("TorahAnytime", "Torah lectures", "https://www.torahanytime.com", Icons.Filled.Public),
-    QuickBookmark("Wikipedia", "Reference encyclopedia", "https://en.wikipedia.org", Icons.Filled.Public)
+    QuickBookmark("Wikipedia", "Reference encyclopedia", "https://en.wikipedia.org", Icons.Filled.Public),
+    QuickBookmark("Amazon", "Pre-render shopping filter", "https://www.amazon.com", Icons.Filled.ShoppingBag),
+    QuickBookmark("Target", "Pre-render shopping filter", "https://www.target.com", Icons.Filled.Storefront),
+    QuickBookmark("Walmart", "Pre-render shopping filter", "https://www.walmart.com", Icons.Filled.ShoppingBag)
 )
 
 private const val DESKTOP_USER_AGENT =
@@ -115,7 +121,8 @@ fun SafeBrowserScreen(
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
 
-    val imageFilter = remember { SafeBrowserImageFilter() }
+    val classifierEngine = remember { ModestyClassifierEngine(context) }
+    val imageFilter = remember { SafeBrowserImageFilter(classifierEngine) }
     val ruleEngine = remember { DnsRuleEngine() }
 
     // Keep local browser rule engine synced with live Room policies & settings
@@ -176,6 +183,7 @@ fun SafeBrowserScreen(
                 webViewRef = null
             }
             imageFilter.close()
+            classifierEngine.close()
         }
     }
 
@@ -451,7 +459,8 @@ fun SafeBrowserScreen(
                                         filterMode = snap.visualFilterMode,
                                         strictness = snap.visionStrictness,
                                         patchStyle = snap.patchStyle,
-                                        isWhitelistedSite = whitelisted
+                                        isWhitelistedSite = whitelisted,
+                                        engineMode = snap.imageFilterEngineMode
                                     )
                                     if (filtered != null) {
                                         if (filtered.wasModified) {

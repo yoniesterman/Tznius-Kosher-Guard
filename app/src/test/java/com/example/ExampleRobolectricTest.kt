@@ -1440,4 +1440,212 @@ class ExampleRobolectricTest {
         val snapped = overlay.currentPhotoMaskRects().first()
         assertEquals("Skin patch must snap upward by exact 180px container delta", android.graphics.Rect(200, 500, 620, 740), snapped)
     }
+
+    @Test
+    fun `dual allowlist and blocklist policy resolution auto-exempts dialers, launchers, keyboards, and systemui`() {
+        val ownPkg = "com.scriptedgenius.tzniusguard"
+        val launchers = setOf("com.google.android.apps.nexuslauncher")
+
+        // 1. Auto-exempted system/essential packages always resolve to TRUSTED_BYPASS regardless of policy mode
+        listOf(
+            ownPkg,
+            "com.google.android.apps.nexuslauncher",
+            "com.android.systemui",
+            "com.google.android.dialer",
+            "com.android.phone",
+            "com.google.android.inputmethod.latin"
+        ).forEach { pkg ->
+            assertEquals(
+                "Auto-exempt $pkg in Allowlist mode",
+                com.example.data.model.AppPolicyMode.TRUSTED_BYPASS,
+                com.example.accessibility.AccessibilityTreePolicyEngine.resolveEffectiveAppPolicy(
+                    packageName = pkg,
+                    explicitPolicyMode = com.example.data.model.AppPolicyMode.FILTERED,
+                    appFilterPolicyMode = com.example.data.model.AppFilterPolicyMode.ALLOWLIST_DEFAULT_FILTER,
+                    ownPackage = ownPkg,
+                    launcherPackages = launchers
+                )
+            )
+            assertEquals(
+                "Auto-exempt $pkg in Blocklist mode",
+                com.example.data.model.AppPolicyMode.TRUSTED_BYPASS,
+                com.example.accessibility.AccessibilityTreePolicyEngine.resolveEffectiveAppPolicy(
+                    packageName = pkg,
+                    explicitPolicyMode = com.example.data.model.AppPolicyMode.FILTERED,
+                    appFilterPolicyMode = com.example.data.model.AppFilterPolicyMode.BLOCKLIST_DEFAULT_ALLOW,
+                    ownPackage = ownPkg,
+                    launcherPackages = launchers
+                )
+            )
+        }
+
+        // Settings stays TRUSTED_BYPASS unless explicitly BLOCKED
+        assertEquals(
+            com.example.data.model.AppPolicyMode.TRUSTED_BYPASS,
+            com.example.accessibility.AccessibilityTreePolicyEngine.resolveEffectiveAppPolicy(
+                packageName = "com.android.settings",
+                explicitPolicyMode = null,
+                appFilterPolicyMode = com.example.data.model.AppFilterPolicyMode.ALLOWLIST_DEFAULT_FILTER,
+                ownPackage = ownPkg,
+                launcherPackages = launchers
+            )
+        )
+        assertEquals(
+            com.example.data.model.AppPolicyMode.BLOCKED,
+            com.example.accessibility.AccessibilityTreePolicyEngine.resolveEffectiveAppPolicy(
+                packageName = "com.android.settings",
+                explicitPolicyMode = com.example.data.model.AppPolicyMode.BLOCKED,
+                appFilterPolicyMode = com.example.data.model.AppFilterPolicyMode.ALLOWLIST_DEFAULT_FILTER,
+                ownPackage = ownPkg,
+                launcherPackages = launchers
+            )
+        )
+
+        // 2. Normal third-party app with no explicit override follows global policy
+        assertEquals(
+            com.example.data.model.AppPolicyMode.FILTERED,
+            com.example.accessibility.AccessibilityTreePolicyEngine.resolveEffectiveAppPolicy(
+                packageName = "com.amazon.mShop.android.shopping",
+                explicitPolicyMode = null,
+                appFilterPolicyMode = com.example.data.model.AppFilterPolicyMode.ALLOWLIST_DEFAULT_FILTER,
+                ownPackage = ownPkg,
+                launcherPackages = launchers
+            )
+        )
+        assertEquals(
+            com.example.data.model.AppPolicyMode.TRUSTED_BYPASS,
+            com.example.accessibility.AccessibilityTreePolicyEngine.resolveEffectiveAppPolicy(
+                packageName = "com.amazon.mShop.android.shopping",
+                explicitPolicyMode = null,
+                appFilterPolicyMode = com.example.data.model.AppFilterPolicyMode.BLOCKLIST_DEFAULT_ALLOW,
+                ownPackage = ownPkg,
+                launcherPackages = launchers
+            )
+        )
+
+        // Explicit blacklist (FILTERED) overrides Blocklist default allow
+        assertEquals(
+            com.example.data.model.AppPolicyMode.FILTERED,
+            com.example.accessibility.AccessibilityTreePolicyEngine.resolveEffectiveAppPolicy(
+                packageName = "com.amazon.mShop.android.shopping",
+                explicitPolicyMode = com.example.data.model.AppPolicyMode.FILTERED,
+                appFilterPolicyMode = com.example.data.model.AppFilterPolicyMode.BLOCKLIST_DEFAULT_ALLOW,
+                ownPackage = ownPkg,
+                launcherPackages = launchers
+            )
+        )
+    }
+
+    @Test
+    fun `hide people only engine keeps product photos visible and hides person photos even when fully clothed`() {
+        val analyzer = com.example.accessibility.RegularAppPhotoAnalyzer()
+        try {
+            val w = 120
+            val h = 120
+            val screenRect = android.graphics.Rect(40, 200, 640, 800)
+
+            // 1. Product-only photo (toaster/couch/book, 0% person mask, no pose, no faces) -> MUST stay visible!
+            val productPixels = IntArray(w * h) { android.graphics.Color.rgb(212, 165, 130) }
+            val zeroMask = FloatArray(w * h) { 0.01f }
+            val productPatch = analyzer.analyzePersonMaskForPatches(
+                pixels = productPixels,
+                w = w,
+                h = h,
+                personMask = zeroMask,
+                maskW = w,
+                maskH = h,
+                faceRects = emptyList(),
+                regionOnScreen = screenRect,
+                isExactPhotoContainer = true,
+                filterMode = com.example.data.model.VisualFilterMode.SKIN_FILTERING,
+                strictness = com.example.data.model.VisionStrictness.STANDARD,
+                patchStyle = com.example.data.model.PatchStyle.COLOR_MATCHED_SOLID,
+                engineMode = com.example.data.model.ImageFilterEngineMode.HIDE_PEOPLE_ONLY
+            )
+            assertEquals("Product-only image with no people must stay completely visible", null, productPatch)
+
+            // 2. Person photo in shopping catalog (even 100% clothed with dark jacket, 0% exposed body skin) -> MUST hide!
+            val personMask = FloatArray(w * h) { 0.0f }
+            for (y in 20 until 100) {
+                for (x in 35 until 85) {
+                    personMask[y * w + x] = 0.90f
+                }
+            }
+            val clothedPixels = IntArray(w * h) { android.graphics.Color.rgb(28, 38, 56) }
+            val personPatch = analyzer.analyzePersonMaskForPatches(
+                pixels = clothedPixels,
+                w = w,
+                h = h,
+                personMask = personMask,
+                maskW = w,
+                maskH = h,
+                faceRects = emptyList(),
+                regionOnScreen = screenRect,
+                isExactPhotoContainer = true,
+                filterMode = com.example.data.model.VisualFilterMode.SKIN_FILTERING,
+                strictness = com.example.data.model.VisionStrictness.STANDARD,
+                patchStyle = com.example.data.model.PatchStyle.COLOR_MATCHED_SOLID,
+                engineMode = com.example.data.model.ImageFilterEngineMode.HIDE_PEOPLE_ONLY
+            )
+            org.junit.Assert.assertNotNull("Person photo must be hidden in HIDE_PEOPLE_ONLY mode", personPatch)
+            personPatch!!
+            assertTrue(personPatch.isFullPhotoRemoval)
+            assertEquals("Photo Hidden (Person Detected)", personPatch.label)
+        } finally {
+            analyzer.close()
+        }
+    }
+
+    @Test
+    fun `modesty classifier engine interprets scores cleanly and reports unavailable when tflite asset is absent`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val engine = com.example.vision.ModestyClassifierEngine(context)
+        try {
+            // Optional modesty_classifier.tflite is absent -> returns UNAVAILABLE so caller falls back cleanly
+            assertFalse(engine.isModelLoaded)
+            val bmp = android.graphics.Bitmap.createBitmap(64, 64, android.graphics.Bitmap.Config.ARGB_8888)
+            val unavailable = engine.classify(bmp, com.example.data.model.VisionStrictness.STANDARD)
+            assertEquals(com.example.vision.ClassifierVerdict.UNAVAILABLE, unavailable.verdict)
+            bmp.recycle()
+
+            // Deterministic score threshold checks
+            val safeOutcome = com.example.vision.ModestyClassifierEngine.interpretOutputScores(
+                floatArrayOf(0.90f, 0.10f),
+                com.example.data.model.VisionStrictness.STANDARD
+            )
+            assertEquals(com.example.vision.ClassifierVerdict.SAFE, safeOutcome.verdict)
+
+            val borderlineOutcome = com.example.vision.ModestyClassifierEngine.interpretOutputScores(
+                floatArrayOf(0.48f, 0.52f),
+                com.example.data.model.VisionStrictness.STANDARD
+            )
+            assertEquals(com.example.vision.ClassifierVerdict.BORDERLINE, borderlineOutcome.verdict)
+
+            val violationOutcome = com.example.vision.ModestyClassifierEngine.interpretOutputScores(
+                floatArrayOf(0.12f, 0.88f),
+                com.example.data.model.VisionStrictness.STANDARD
+            )
+            assertEquals(com.example.vision.ClassifierVerdict.MODESTY_VIOLATION, violationOutcome.verdict)
+        } finally {
+            engine.close()
+        }
+    }
+
+    @Test
+    fun `per-app image filter engine override takes precedence over global engine default`() {
+        assertEquals(
+            com.example.data.model.ImageFilterEngineMode.HIDE_PEOPLE_ONLY,
+            com.example.accessibility.AccessibilityTreePolicyEngine.resolveEffectiveImageEngine(
+                overrideEngine = null,
+                globalEngine = com.example.data.model.ImageFilterEngineMode.HIDE_PEOPLE_ONLY
+            )
+        )
+        assertEquals(
+            com.example.data.model.ImageFilterEngineMode.ON_DEVICE_CLASSIFIER,
+            com.example.accessibility.AccessibilityTreePolicyEngine.resolveEffectiveImageEngine(
+                overrideEngine = com.example.data.model.ImageFilterEngineMode.ON_DEVICE_CLASSIFIER,
+                globalEngine = com.example.data.model.ImageFilterEngineMode.HIDE_PEOPLE_ONLY
+            )
+        )
+    }
 }

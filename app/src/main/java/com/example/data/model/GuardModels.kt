@@ -120,9 +120,48 @@ enum class RuleAction(val label: String) {
 }
 
 enum class AppPolicyMode(val label: String, val subtitle: String) {
-    FILTERED("Filtered", "DNS filtering & skin masking active"),
+    FILTERED("Filtered", "DNS filtering & image shield active"),
     TRUSTED_BYPASS("Trusted / Bypass", "Excluded from VPN & visual overlay"),
     BLOCKED("Blocked", "DNS dropped & package restricted")
+}
+
+enum class AppFilterPolicyMode(
+    val label: String,
+    val shortLabel: String,
+    val description: String
+) {
+    ALLOWLIST_DEFAULT_FILTER(
+        label = "Filter All Except Whitelisted",
+        shortLabel = "Allowlist",
+        description = "Every non-system app is filtered by default unless toggled to Whitelisted (Bypass)"
+    ),
+    BLOCKLIST_DEFAULT_ALLOW(
+        label = "Allow All Except Blacklisted",
+        shortLabel = "Blocklist",
+        description = "Every app runs unfiltered by default unless toggled to Blacklisted (Filtered)"
+    )
+}
+
+enum class ImageFilterEngineMode(
+    val label: String,
+    val shortLabel: String,
+    val description: String
+) {
+    HIDE_PEOPLE_ONLY(
+        label = "Hide Photos With People",
+        shortLabel = "Hide People",
+        description = "Recommended for Amazon, Target & Walmart — hides any photo containing a person while keeping product-only images visible"
+    ),
+    ON_DEVICE_CLASSIFIER(
+        label = "AI Image Classifier",
+        shortLabel = "AI Classifier",
+        description = "On-device TensorFlow Lite modesty classifier with anatomical fallback when borderline"
+    ),
+    SAFE_BROWSER_FIRST(
+        label = "Safe Browser Mode",
+        shortLabel = "Safe Browser",
+        description = "Pre-render interception inside Tznius Safe Browser with zero screenshot lag or scroll drift"
+    )
 }
 
 enum class VisualFilterMode(val label: String, val description: String) {
@@ -228,6 +267,8 @@ data class InstalledAppInfo(
     val packageName: String,
     val label: String,
     val policyMode: AppPolicyMode,
+    val imageEngineOverride: ImageFilterEngineMode? = null,
+    val hasExplicitPolicy: Boolean = false,
     val waBlockChannels: Boolean = true,
     val waBlockStatus: Boolean = true,
     val waBlockMetaAi: Boolean = true,
